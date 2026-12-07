@@ -5,7 +5,7 @@
  *   1. Hold the decrypted vault cache in service worker memory
  *   2. Handle messages from popup and content scripts
  *   3. Manage auto-lock via chrome.alarms
- *   4. Match detected forms against vault items and set badge
+ *   4. Match detected forms against vault items and set each tab's badge
  *   5. Send autofill data to content scripts
  */
 
@@ -18,6 +18,8 @@ import type {
 } from '@/lib/messages';
 import * as vault from '@/lib/vault-cache';
 import { uriMatchesPage } from '@/lib/item-format';
+import { USERNAME_SELECTOR } from '@/lib/autofill-selectors';
+import { TabBadges } from '@/lib/badge';
 
 // ── Auto-lock alarm ────────────────────────────────────────────────────────
 
@@ -31,27 +33,47 @@ function resetAutoLock(): void {
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === AUTO_LOCK_ALARM) {
     vault.lock();
-    chrome.action.setBadgeText({ text: '' });
+    void badges.refreshAll();
   }
 });
 
 // ── Badge management ───────────────────────────────────────────────────────
 
-function updateBadgeForUri(uri: string): void {
-  if (!vault.isUnlocked()) {
-    chrome.action.setBadgeText({ text: '' });
-    return;
-  }
+/**
+ * Asks a document's content script to answer, to learn whether the document
+ * is still the one its tab shows. INJECT_AUTOFILL is the one message the
+ * content script answers; ':not(*)' matches no element, so nothing is
+ * focused or filled.
+ */
+const DOCUMENT_PROBE: InjectAutofillMessage = {
+  type: 'INJECT_AUTOFILL',
+  payload: { selector: ':not(*)', value: '' },
+};
 
-  // Search vault items matching this URI
-  const matches = vault.search('', uri);
-  if (matches.length > 0) {
-    chrome.action.setBadgeText({ text: String(matches.length) });
-    chrome.action.setBadgeBackgroundColor({ color: '#6366f1' });
-  } else {
-    chrome.action.setBadgeText({ text: '' });
-  }
-}
+const badges = new TabBadges(
+  {
+    setBadgeText: (details) => chrome.action.setBadgeText(details),
+    setBadgeBackgroundColor: (details) => chrome.action.setBadgeBackgroundColor(details),
+    openTabIds: async () =>
+      (await chrome.tabs.query({})).flatMap((tab) => (tab.id === undefined ? [] : [tab.id])),
+    documentShown: (tabId, documentId) =>
+      chrome.tabs.sendMessage(tabId, DOCUMENT_PROBE, { documentId }).then(
+        () => true,
+        () => false,
+      ),
+  },
+  (pageUrl) => (vault.isUnlocked() ? vault.search('', pageUrl).length : 0),
+);
+
+// A starting worker has a locked vault (it lives only in worker memory), but
+// Chrome still shows the per-tab counts an earlier worker set: clear them.
+void badges.refreshAll();
+
+chrome.tabs.onActivated.addListener(({ tabId }) => badges.activated(tabId));
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.status === 'complete') void badges.loaded(tabId);
+});
+chrome.tabs.onRemoved.addListener((tabId) => badges.removed(tabId));
 
 // ── Message router ─────────────────────────────────────────────────────────
 
@@ -93,10 +115,21 @@ async function handleMessage(
     // The only message a content script sends. Use the sending frame's real
     // URL, not the one the page put in the payload. sender.url is set for
     // content scripts without the "tabs" permission; sender.tab.url is not.
-    if (sender.id !== chrome.runtime.id || !sender.tab || sender.frameId !== 0 || !sender.url) {
+    if (
+      sender.id !== chrome.runtime.id ||
+      sender.tab?.id === undefined ||
+      sender.frameId !== 0 ||
+      !sender.url ||
+      !sender.documentId
+    ) {
       return { ok: false, error: 'Not allowed' };
     }
-    updateBadgeForUri(sender.url);
+    badges.formDetected({
+      tabId: sender.tab.id,
+      url: sender.url,
+      documentId: sender.documentId,
+      documentLifecycle: sender.documentLifecycle,
+    });
     return { ok: true };
   }
   if (!fromExtensionPage(sender)) {
@@ -106,14 +139,17 @@ async function handleMessage(
   switch (msg.type) {
     case 'UNLOCK_VAULT': {
       const success = await vault.unlock(msg.payload.password);
-      if (success) resetAutoLock();
+      if (success) {
+        resetAutoLock();
+        await badges.refreshAll();
+      }
       return { ok: success, error: success ? undefined : 'Invalid password' };
     }
 
     case 'LOCK_VAULT': {
       vault.lock();
       chrome.alarms.clear(AUTO_LOCK_ALARM);
-      chrome.action.setBadgeText({ text: '' });
+      await badges.refreshAll();
       return { ok: true };
     }
 
@@ -156,7 +192,7 @@ async function handleMessage(
       // Full logout: lock vault, clear session, clear badge
       await vault.clearSession();
       chrome.alarms.clear(AUTO_LOCK_ALARM);
-      chrome.action.setBadgeText({ text: '' });
+      await badges.refreshAll();
       return { ok: true };
     }
 
@@ -177,7 +213,7 @@ async function sendAutofillToTab(
   const usernameMsg: InjectAutofillMessage = {
     type: 'INJECT_AUTOFILL',
     payload: {
-      selector: 'input[type="email"], input[type="text"][autocomplete="username"], input[type="text"]',
+      selector: USERNAME_SELECTOR,
       value: username,
     },
   };
