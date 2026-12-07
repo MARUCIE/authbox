@@ -118,7 +118,13 @@ final class AuthorizationCenter: ObservableObject {
         // A random suffix, not capabilities.count: grant/revoke sequences made
         // count-based ids collide, and duplicate ids crashed the broker's
         // capability dictionary on every incoming request after relaunch.
-        let agentId = "agent_\(name.lowercased().replacingOccurrences(of: " ", with: "_"))_\(UUID().uuidString.prefix(8).lowercased())"
+        // Re-draw on the (32-bit, unlikely) chance the suffix hits a live id, so
+        // uniqueness holds against the current grant set, not just in probability.
+        let slug = name.lowercased().replacingOccurrences(of: " ", with: "_")
+        var agentId = ""
+        repeat {
+            agentId = "agent_\(slug)_\(UUID().uuidString.prefix(8).lowercased())"
+        } while capabilities.contains(where: { $0.id == agentId })
         var policies: [AgentPolicy] = []
         let stamp = Date(timeIntervalSince1970: 0)
         if !allowedItemTypes.isEmpty {
@@ -393,6 +399,10 @@ struct AuthorizationsView: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(cap.name).font(.body.weight(.medium))
+                        // The agent presents this id with its token; it has a random
+                        // suffix, so the operator cannot derive it and must read it here.
+                        Text(cap.id).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                            .textSelection(.enabled)
                         Text(cap.policies.map { $0.policyType.rawValue }.joined(separator: " · "))
                             .font(.caption2).foregroundStyle(.secondary)
                     }

@@ -124,8 +124,56 @@ Trigger: the owner's words relayed on 2026-12-07, "推进authbox的自动化优�
 
 ### Round 2 Queue
 
-- [ ] T7: Web: a seed-derived key never sits next to a server session (`openLocalVault` for /create and /restore) | files: apps/web/lib/vault-store.ts, apps/web/lib/vault-store.test.ts, apps/web/app/(auth)/create/page.tsx, apps/web/app/(auth)/restore/page.tsx | verify: cd /home/user/authbox/apps/web && node --experimental-strip-types --test lib/vault-store.test.ts
+- [ ] T7: Web: a seed-derived key never sits next to a server session (`openLocalVault` for /create and /restore) | files: apps/web/lib/vault-store.ts, apps/web/lib/vault-store.test.ts, apps/web/lib/vault-service.ts, apps/web/app/(auth)/create/page.tsx, apps/web/app/(auth)/restore/page.tsx | verify: cd /home/user/authbox/apps/web && node --experimental-strip-types --test lib/vault-store.test.ts
 - [ ] T8: macOS: broker agent ids are unique and duplicate persisted ids no longer trap the broker (ported from the owner's draft PR #2) | files: apps/macos/AuthBoxMac/Features/Authorizations/AuthorizationsView.swift | verify: ! grep -q 'capabilities.count)"' /home/user/authbox/apps/macos/AuthBoxMac/Features/Authorizations/AuthorizationsView.swift && grep -q 'uniquingKeysWith' /home/user/authbox/apps/macos/AuthBoxMac/Features/Authorizations/AuthorizationsView.swift
 - [ ] T9: Final independent verifier grades R8-R14 over T7-T8 and the PR head | files: doc/00_project/initiative_10_auth_box/goal/GOAL_LOOP_PLAN.md | verify: grep -q 'Round 2 final verdict: PASS' /home/user/authbox/doc/00_project/initiative_10_auth_box/goal/GOAL_LOOP_PLAN.md
 
 ### Round 2 audit log
+
+Auditors and verifiers are separate agents from the writer (Workflow run wf_13c725ea-fee).
+
+#### T7 (web key-swap hazard)
+
+- Writer: commit 7b7925f. New store action `openLocalVault` clears sessionToken, userId, items and lastSync and installs
+  the seed key in one update; /create and /restore use it; a test pins the store's `unlockVault` to the login and unlock pages.
+- Round 1 (correctness and test strength), 7 findings checked. Changed: `vault-store.test.ts` rewritten (locked-session
+  case, items really cleared, a store subscription that fails if any published state pairs the seed key with a session,
+  the caller pin now catches selectors, `getState()` and destructuring under app/, components/ and lib/). The old test
+  caught 2 of 7 mutants; the new one catches all 7.
+- Round 2 (security and fail-closed bypasses), 9 findings checked. Changed: `lib/vault-service.ts`: `createVaultItem` and
+  `updateVaultItem` now check that the store's vault key is still the one the write started with before touching the
+  store, as `syncVault` already did. Reproduced first: an account write in flight during /create put the account's
+  decrypted item into the seed vault. Two tests added; both fail without the check.
+- Round 3 (regression and scope), checked login, unlock, lock/unlock cycles, logout and all createVaultItem callers.
+  Changed: the in-flight tests wait for the requests to reach the API instead of a fixed 50 ms.
+- Verifier: FAIL on R10 only (`vault-service.ts` was not in the row's files list). Fixed by widening the row above;
+  R8 (6 of 7 tests fail on `main` 186f009), R9 and R12 PASS. Re-graded by the T9 verifier.
+
+#### T8 (macOS broker agent-id collision)
+
+- Writer: commit 5fe8022, ported from the owner's draft PR #2 (introduced in c7d01fe, branch
+  `claude/code-review-bugs-perf-fl6f08`).
+- Round 1 (correctness), changed: the suffix is drawn again while it matches a live grant id, so uniqueness holds
+  against the current grant set.
+- Round 2 (security), no change: every grant goes through `addScopedCapability`; the broker closure is the only production
+  dictionary keyed by capability ids; legacy duplicates fail closed ("Agent authentication failed"), no privilege mix-up.
+- Round 3 (regression), changed: the grant list shows each agent id (small, selectable). With a random suffix the id
+  can no longer be derived from the name and grant order, and an external agent must present it with its token.
+- Verifier: PASS. Not compiled or tested: no Swift toolchain here and no macOS CI job; it must be built in Xcode before merge.
+
+### Round 2 open items for the owner
+
+- DP-01 product choice: A (server-backed account, recommended), B (local-first web vault) or C (stop sending new users
+  to /create and /restore). T7 removes the key-swap hazard but not the dead end: /create still ends at /login.
+- DP-03 signing: `scripts/package-dmg.sh` RELEASE tier re-signs with `codesign --force --deep` and no `--entitlements`;
+  left alone because it is signing. Developer ID cert, notarytool profile and the Touch ID "Finish setup" tap are owner steps.
+- DP-02 keys: revoke and reissue the leaked key, then choose A, B or C for the broker client; `scripts/broker-smoke-test.py`
+  still defaults to the old count-based id `agent_claude_agent_0` and needs the real id from the grant list.
+- DP-04 Sparkle: adopt, defer or drop.
+- Wallet: the first mainnet send, and whether the mainnet gate also moves into the broadcast handler or relay.
+- The owner's draft PR #2 (2026-09-25, 7 commits, not merged, diverged from `main` since 2026-06-18) holds many more
+  fixes (TOTP login token, server-side mainnet step-up, vault sync cursor, SSRF, iOS ciphertext at rest). Owner decides
+  whether to rebase, port in parts, or close it.
+- Local note: `turbo run ... --force` can fail web typecheck with TS6053 because `typecheck` runs beside `next build`
+  and reads `.next/types`; cached and CI runs pass. A `typecheck` dependency on `build` in turbo.json would remove the race.
+
