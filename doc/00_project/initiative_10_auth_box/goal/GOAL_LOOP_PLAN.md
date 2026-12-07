@@ -187,3 +187,47 @@ Auditors and verifiers are separate agents from the writer (Workflow run wf_13c7
   before merge.
 
 Round 2 final verdict: PASS (T8 not compiled; see the gap above).
+
+## Round 3: port the PR #2 fixes main still lacks (2026-12-07)
+
+### Round 3 Goal Contract
+
+- Objective: go through the owner's draft PR #2 item by item and port, with tests, every fix that current `main` still
+  lacks and that needs no owner decision. No merge, no keys, signing, deploys, migrations or dependency upgrades.
+- Inventory: 34 items. 4 already on `main` (A1, A11, A13, A15), 12 portable (below), the rest on the decision list.
+
+### Round 3 Queue
+
+- [x] P1 mcp-protocol A5 + A6: step-up reachable, Invalid Request for a non-string method, sanitizer denial audited.
+- [x] P2 api A14: debounced session touch, hourly reaper (first sweep at start). No migration.
+- [x] P3 TOTP A17 (web + iOS): malformed otpauth URIs return null instead of crashing or looping.
+- [x] P4 console A29: telemetry timestamps clamped, writes buffered, no double decode (`?error=%25zz` no longer 500).
+- [x] P5 extension A30: no bare `input[type="text"]` autofill, badge per tab.
+- [x] P6 release gate A33: scan reads triggers without line numbers and only added lines; self-test wired into
+      `release_gate.sh` and `make postmortem-scan-test`.
+- [x] P7 macOS A22, A23, A26, A27 (Swift, not compiled).
+- [x] P8 iOS A21 sync (Swift, not compiled).
+
+### Round 3 audit log
+
+- Each group: tests written red first, then three audit rounds; every round-3 finding was fixed in the group.
+- Independent verifier on 0ce62a6..76488e3: 7 of 8 commits PASS (macOS and iOS by reading only). FAIL on the release
+  gate commit: its self-test fixtures matched PM-20260531-001, so the gate tripped on itself. Fixed in cdcbf00; the scan
+  over the whole range now passes.
+- Verifier low findings fixed: D7 reaper now sweeps at start; D3 a failed policy read after approval now denies and
+  writes an audit row (5e2624b). Each has a test that fails on the old code.
+- Known low gaps, left open: D2 a rate limit charged in one window can let one approved call through at max+1 after a
+  window rollover; D4 up to 250 ms of buffered console telemetry is lost on a hard kill; D5 legacy iOS records without
+  `updatedAt` skip last-write-wins; D6 the macOS failed-auth audit cap is one shared 20/min budget.
+- A33 made the postmortem gate live: before it, no trigger could ever match. Existing triggers now fire.
+
+### Round 3 open items for the owner
+
+- Not compiled: P7 and P8 need an Xcode build and test run before merge.
+- TOTP: stored items with digits outside 1..10, period below 1 or `=` inside the secret stop showing codes.
+- API surface: `SessionRepository` gains `DeleteExpired`; `VaultBlobCodec.CodecError` gains `malformedRecordName`.
+- Not ported, owner decision: A2 TOTP replay store (migration 012), A3 iOS ciphertext at rest, A4 rest of SSRF
+  address pinning, A7 mainnet step-up, A8 sync cursor (migration 013), A9 rest of the audit chain, A10 login
+  enumeration, A12 409 revision conflict, A16 iOS funds path, A18 derivePassword, A19 Arweave AAD, A20 iOS RNG and
+  keychain, A24 biometric restore, A25 generator, A28 console admin gate, A31 DP-01, A32 derive dialog, A35 leftovers.
+  The next.js upgrade commit 58db72b is a dependency change and was skipped.
