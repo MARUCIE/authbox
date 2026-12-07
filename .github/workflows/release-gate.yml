@@ -41,6 +41,11 @@ jobs:
           cache: "npm"
           cache-dependency-path: apps/console/package-lock.json
 
+      # The postmortem scan evaluates every trigger with ripgrep and exits 2
+      # without it; ubuntu-latest does not ship rg.
+      - name: Install ripgrep
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ripgrep
+
       - name: Resolve base/head
         id: refs
         shell: bash
