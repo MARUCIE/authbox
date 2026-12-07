@@ -14,6 +14,37 @@ export interface AccessDecision {
   appliedPolicies: string[];
   /** When step-up is required, this contains a request ID to track the approval. */
   pendingApprovalId?: string;
+  /** How long to wait for the step-up approval, from the policy's approvalTimeoutSeconds. */
+  approvalTimeoutMs?: number;
+  /**
+   * On a step-up decision: the rate_limit policies ranked below the step-up,
+   * which evaluate() only checked. commitStepUp charges them on approval.
+   */
+  deferredPolicyIds?: string[];
+}
+
+type PolicyResult = { allowed: boolean; reason: string; pendingApprovalId?: string };
+
+const DEFAULT_APPROVAL_TIMEOUT_SECONDS = 60;
+/** Longest step-up wait a policy may ask for; also keeps the delay inside setTimeout's range. */
+const MAX_APPROVAL_TIMEOUT_SECONDS = 24 * 60 * 60;
+/**
+ * Most step-up prompts one agent may have open at once. Rate limits ranked
+ * below a step-up are only charged on approval, so this is what bounds the
+ * prompts (and pending entries) a flood of calls can create.
+ */
+const MAX_PENDING_APPROVALS_PER_AGENT = 3;
+
+/**
+ * Policy rules arrive unvalidated, and setTimeout turns NaN, 0, negatives and
+ * delays above 2^31-1 ms into an immediate auto-deny. Use the default for an
+ * unusable value and cap a long one.
+ */
+function approvalTimeoutMs(seconds: unknown): number {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) {
+    return DEFAULT_APPROVAL_TIMEOUT_SECONDS * 1000;
+  }
+  return Math.min(seconds, MAX_APPROVAL_TIMEOUT_SECONDS) * 1000;
 }
 
 export interface PendingApproval {
@@ -25,6 +56,11 @@ export interface PendingApproval {
   reason: string;
   createdAt: number;
   resolve: (approved: boolean) => void;
+}
+
+/** Enabled policies, highest priority first. */
+function byPriority(policies: AgentPolicy[]): AgentPolicy[] {
+  return policies.filter((p) => p.enabled).sort((a, b) => b.priority - a.priority);
 }
 
 export class PolicyEngine {
@@ -40,26 +76,111 @@ export class PolicyEngine {
       return { allowed: false, reason: 'No policies defined', appliedPolicies: [] };
     }
 
-    const enabled = policies
-      .filter((p) => p.enabled)
-      .sort((a, b) => b.priority - a.priority);
+    const enabled = byPriority(policies);
 
     if (enabled.length === 0) {
       return { allowed: false, reason: 'All policies disabled', appliedPolicies: [] };
     }
 
     const applied: string[] = [];
+    const deferred: string[] = [];
+    let stepUp: { pendingApprovalId: string; approvalTimeoutMs: number } | undefined;
 
     for (const policy of enabled) {
-      const result = this.evaluatePolicy(policy, request);
+      // Behind a pending step-up the call may never be granted (the user can
+      // refuse, and list_available_services never asks), so a rate limit there
+      // is only checked here and is charged by commitStepUp once approved.
+      const defer = stepUp !== undefined && policy.policyType === 'rate_limit';
+      const result: PolicyResult = defer
+        ? this.checkRateLimit(policy.id, request.agentId, policy.rules, 'check')
+        : this.evaluatePolicy(policy, request);
       applied.push(policy.id);
+      if (defer) deferred.push(policy.id);
 
+      if (result.allowed) continue;
+
+      // A step-up is only offered once every other policy has passed, so a
+      // user approval can never override an unrelated deny, including one from
+      // a lower-priority policy that comes later in this loop.
+      if (result.pendingApprovalId) {
+        stepUp ??= {
+          pendingApprovalId: result.pendingApprovalId,
+          approvalTimeoutMs: approvalTimeoutMs(policy.rules.approvalTimeoutSeconds),
+        };
+        continue;
+      }
+
+      return { allowed: false, reason: result.reason, appliedPolicies: applied };
+    }
+
+    if (stepUp) {
+      if (this.pendingApprovalCount(request.agentId) >= MAX_PENDING_APPROVALS_PER_AGENT) {
+        return { allowed: false, reason: 'Too many step-up approvals pending', appliedPolicies: applied };
+      }
+      return {
+        allowed: false,
+        reason: 'Step-up approval required',
+        appliedPolicies: applied,
+        deferredPolicyIds: deferred,
+        ...stepUp,
+      };
+    }
+
+    return { allowed: true, reason: 'All policies passed', appliedPolicies: applied };
+  }
+
+  /**
+   * Finish a step-up the user approved, judging the request again on
+   * `policies` as they stand now (the caller re-reads them): an approval can
+   * wait up to a day, and in that time a time window may close or the user may
+   * narrow or disable a policy. Step-up policies are skipped, so this never
+   * asks again. Rate limits are charged at most once per request: one charged
+   * by evaluate() is only checked with this request already counted; one
+   * deferred, or added since, is charged here, and only when every policy
+   * passes.
+   */
+  commitStepUp(
+    policies: AgentPolicy[],
+    request: AccessRequest,
+    pending: AccessDecision,
+  ): AccessDecision {
+    const enabled = byPriority(policies);
+    if (enabled.length === 0) {
+      return {
+        allowed: false,
+        reason: policies.length === 0 ? 'No policies defined' : 'All policies disabled',
+        appliedPolicies: [],
+      };
+    }
+
+    const applied: string[] = [];
+    const toCharge: AgentPolicy[] = [];
+
+    for (const policy of enabled) {
+      applied.push(policy.id);
+      let result: PolicyResult;
+      if (policy.policyType === 'step_up') {
+        continue;
+      } else if (policy.policyType === 'rate_limit') {
+        const charged =
+          pending.appliedPolicies.includes(policy.id) &&
+          !pending.deferredPolicyIds?.includes(policy.id);
+        result = this.checkRateLimit(
+          policy.id, request.agentId, policy.rules, charged ? 'counted' : 'check',
+        );
+        if (!charged) toCharge.push(policy);
+      } else {
+        result = this.evaluatePolicy(policy, request);
+      }
       if (!result.allowed) {
         return { allowed: false, reason: result.reason, appliedPolicies: applied };
       }
     }
 
-    return { allowed: true, reason: 'All policies passed', appliedPolicies: applied };
+    for (const policy of toCharge) {
+      this.checkRateLimit(policy.id, request.agentId, policy.rules, 'charge');
+    }
+    return { allowed: true, reason: 'Step-up approval granted by user', appliedPolicies: applied };
   }
 
   /**
@@ -79,10 +200,7 @@ export class PolicyEngine {
     );
   }
 
-  private evaluatePolicy(
-    policy: AgentPolicy,
-    request: AccessRequest,
-  ): { allowed: boolean; reason: string } {
+  private evaluatePolicy(policy: AgentPolicy, request: AccessRequest): PolicyResult {
     const rules = policy.rules;
 
     switch (policy.policyType) {
@@ -91,11 +209,11 @@ export class PolicyEngine {
       case 'action_perm':
         return this.checkActionPermission(rules, request);
       case 'rate_limit':
-        return this.checkRateLimit(policy.id, request.agentId, rules);
+        return this.checkRateLimit(policy.id, request.agentId, rules, 'charge');
       case 'time_window':
         return this.checkTimeWindow(rules);
       case 'step_up':
-        return this.checkStepUp(rules, request);
+        return this.checkStepUp(rules);
       default:
         return { allowed: false, reason: `Unknown policy type: ${policy.policyType}` };
     }
@@ -158,10 +276,16 @@ export class PolicyEngine {
     return { allowed: true, reason: 'Action permitted' };
   }
 
+  /**
+   * `charge` counts the request when it fits. `check` only asks whether it
+   * would fit. `counted` asks whether a request already charged still fits,
+   * for a limit lowered after it was charged. The last two change no counter.
+   */
   private checkRateLimit(
     policyId: string,
     agentId: string,
     rules: PolicyRules,
+    mode: 'charge' | 'check' | 'counted',
   ): { allowed: boolean; reason: string } {
     if (!rules.maxRequests || !rules.windowSeconds) {
       return { allowed: true, reason: 'No rate limit configured' };
@@ -173,15 +297,16 @@ export class PolicyEngine {
     const counter = this.rateLimitCounters.get(key);
 
     if (!counter || now - counter.windowStart >= counter.windowMs || counter.windowMs !== windowMs) {
-      this.rateLimitCounters.set(key, { count: 1, windowStart: now, windowMs });
+      if (mode === 'charge') this.rateLimitCounters.set(key, { count: 1, windowStart: now, windowMs });
       return { allowed: true, reason: 'Rate limit check passed' };
     }
 
-    if (counter.count >= rules.maxRequests) {
+    const used = mode === 'counted' ? counter.count - 1 : counter.count;
+    if (used >= rules.maxRequests) {
       return { allowed: false, reason: `Rate limit exceeded: ${rules.maxRequests} requests per ${rules.windowSeconds}s` };
     }
 
-    counter.count++;
+    if (mode === 'charge') counter.count++;
     return { allowed: true, reason: 'Rate limit check passed' };
   }
 
@@ -212,10 +337,7 @@ export class PolicyEngine {
     return { allowed: true, reason: 'Time window check passed' };
   }
 
-  private checkStepUp(
-    rules: PolicyRules,
-    request: AccessRequest,
-  ): { allowed: boolean; reason: string; pendingApprovalId?: string } {
+  private checkStepUp(rules: PolicyRules): PolicyResult {
     if (!rules.requireApproval) {
       return { allowed: true, reason: 'No step-up required' };
     }
@@ -233,14 +355,24 @@ export class PolicyEngine {
   /**
    * Request step-up approval asynchronously. Returns a promise that resolves
    * when the user approves or rejects the request. Times out after the
-   * specified duration (default: 60s).
+   * specified duration (default: 60s), which callers take from the decision's
+   * approvalTimeoutMs.
    */
   requestApproval(
     approvalId: string,
     request: AccessRequest,
-    timeoutMs = 60_000,
+    timeoutMs = DEFAULT_APPROVAL_TIMEOUT_SECONDS * 1000,
   ): Promise<boolean> {
     return new Promise<boolean>((resolve) => {
+      // Auto-reject on timeout. Unref'd so a pending approval never keeps the
+      // process alive, and cleared as soon as the user answers.
+      const timer = setTimeout(() => {
+        if (this.pendingApprovals.delete(approvalId)) {
+          resolve(false);
+        }
+      }, timeoutMs);
+      timer.unref?.();
+
       const pending: PendingApproval = {
         id: approvalId,
         agentId: request.agentId,
@@ -250,6 +382,7 @@ export class PolicyEngine {
         reason: 'Step-up approval required for this action',
         createdAt: Date.now(),
         resolve: (approved: boolean) => {
+          clearTimeout(timer);
           this.pendingApprovals.delete(approvalId);
           resolve(approved);
         },
@@ -259,14 +392,6 @@ export class PolicyEngine {
 
       // Notify the bridge (extension popup) about the approval request
       this.onApprovalNeeded?.(pending);
-
-      // Auto-reject on timeout
-      setTimeout(() => {
-        if (this.pendingApprovals.has(approvalId)) {
-          this.pendingApprovals.delete(approvalId);
-          resolve(false);
-        }
-      }, timeoutMs);
     });
   }
 
@@ -279,6 +404,14 @@ export class PolicyEngine {
 
     pending.resolve(approved);
     return true;
+  }
+
+  private pendingApprovalCount(agentId: string): number {
+    let count = 0;
+    for (const pending of this.pendingApprovals.values()) {
+      if (pending.agentId === agentId) count++;
+    }
+    return count;
   }
 
   /** Get all pending approvals (for UI display). */
