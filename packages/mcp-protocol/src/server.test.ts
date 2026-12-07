@@ -288,6 +288,34 @@ describe("AuthBoxMCPServer request handling", () => {
     ws.close();
   });
 
+  it("denies and audits an approved request when the policy re-check fails", async () => {
+    const audit: AuditEvent[] = [];
+    let policyReads = 0;
+    startServer({
+      ...bridge(),
+      getPolicies: async () => {
+        policyReads += 1;
+        if (policyReads > 1) throw new Error("policy store down");
+        return [rule("stepup", "step_up", 5, { requireApproval: true })];
+      },
+      getCredential: async () => ({ password: "s3cret" }),
+      logAudit: async (e) => {
+        audit.push(e);
+      },
+      notifyApproval: (approval) => {
+        queueMicrotask(() => server?.resolveApproval(approval.id, true));
+      },
+    });
+    const ws = await connect();
+
+    const msg = await call(ws, 9, "get_credential", { service_name: "GitHub" });
+    const result = msg.result as ToolResult;
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).not.toContain("s3cret");
+    expect(audit.map((e) => e.decision)).toEqual(["denied"]);
+    ws.close();
+  });
+
   it("does not ask for step-up approval when another policy denies", async () => {
     // Settle any approval at once, so a regression fails on the assertions
     // below instead of hanging until the test times out.

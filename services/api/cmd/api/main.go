@@ -62,10 +62,27 @@ func runMigrations(dsn, migrationsDir string, down bool) error {
 // sessionReapInterval is how often expired sessions are deleted.
 const sessionReapInterval = time.Hour
 
-// runSessionReaper calls deleteExpired once per interval until ctx is done.
-// Session reads already filter on expires_at; without this sweep the sessions
-// table grows without bound.
+// runSessionReaper calls deleteExpired once at start, then once per interval
+// until ctx is done. The first sweep runs at start so a service that restarts
+// more often than the interval still deletes expired sessions. Session reads
+// already filter on expires_at; without this sweep the sessions table grows
+// without bound.
 func runSessionReaper(ctx context.Context, interval time.Duration, deleteExpired func(context.Context) (int64, error)) {
+	sweep := func() (stop bool) {
+		n, err := deleteExpired(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return true
+			}
+			slog.Warn("session reaper failed", "error", err)
+			return false
+		}
+		slog.Info("session reaper removed expired sessions", "count", n)
+		return false
+	}
+	if ctx.Err() != nil || sweep() {
+		return
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -73,15 +90,9 @@ func runSessionReaper(ctx context.Context, interval time.Duration, deleteExpired
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			n, err := deleteExpired(ctx)
-			if err != nil {
-				if ctx.Err() != nil {
-					return
-				}
-				slog.Warn("session reaper failed", "error", err)
-				continue
+			if sweep() {
+				return
 			}
-			slog.Info("session reaper removed expired sessions", "count", n)
 		}
 	}
 }
