@@ -475,11 +475,27 @@ export class AuthBoxMCPServer {
       };
     }
 
-    const committed = this.policyEngine.commitStepUp(
-      await this.bridge.getPolicies(session.agentId),
-      request,
-      decision,
-    );
+    let freshPolicies;
+    try {
+      freshPolicies = await this.bridge.getPolicies(session.agentId);
+    } catch (err) {
+      // Fail closed, and still leave an audit row for the approved request.
+      decision.allowed = false;
+      decision.reason = `Policy re-check after approval failed: ${
+        err instanceof Error ? err.message : String(err)
+      }`;
+      await this.logAccess(session, auditAction, resourceId, decision);
+      return {
+        content: [
+          {
+            type: "text",
+            text: "Access denied: policies could not be re-checked after approval",
+          },
+        ],
+        isError: true,
+      };
+    }
+    const committed = this.policyEngine.commitStepUp(freshPolicies, request, decision);
     decision.allowed = committed.allowed;
     decision.reason = committed.reason;
     decision.appliedPolicies = committed.appliedPolicies;

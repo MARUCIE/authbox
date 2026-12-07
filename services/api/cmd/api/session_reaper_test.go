@@ -146,3 +146,21 @@ func TestStopSessionReaperWaitsForInFlightSweep(t *testing.T) {
 		t.Fatal("stop returned while DeleteExpired was still running")
 	}
 }
+
+func TestSessionReaperSweepsOnceAtStart(t *testing.T) {
+	captureLogs(t)
+	called := make(chan struct{}, 1)
+	stop := startSessionReaper(context.Background(), time.Hour, func(context.Context) (int64, error) {
+		select {
+		case called <- struct{}{}:
+		default:
+		}
+		return 0, nil
+	})
+	defer stopWithin(t, stop)
+	select {
+	case <-called:
+	case <-time.After(2 * time.Second):
+		t.Fatal("DeleteExpired was not called at start; with an hourly interval a frequently restarted service would never sweep")
+	}
+}
