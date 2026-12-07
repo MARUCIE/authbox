@@ -90,3 +90,42 @@ line numbers in every pack are now pinned to `main` `186f009`, because this bran
 CI on `7890f69`: go, typescript, architecture, e2e, release-gate and agent-design-check all success.
 
 Final verdict: PASS
+
+## Round 2: code defects found in round 1 (2026-12-07)
+
+Trigger: the owner's words relayed on 2026-12-07, "推进authbox的自动化优化loop". Same branch and draft PR #5.
+
+### Round 2 Goal Contract
+
+- Objective: fix, on this branch, the round-1 code defects that need no owner decision, each with a regression test that
+  fails on `main` 186f009, and list every remaining open item with the owner's exact next step.
+- In scope: the web onboarding key-swap hazard (DP-01, section 1) and the macOS broker agent-id collision (DP-02).
+- Out of scope (owner or decision): the DP-01 product choice (A, B or C) and any change to SRP, the session guard or
+  key models; the RELEASE-tier re-sign in `scripts/package-dmg.sh` (signing, DP-03); keys, secrets, the live proxy and
+  the broker client (DP-02); Sparkle (DP-04); the first mainnet send and whether the mainnet gate moves into the handler
+  or relay; dependencies, migrations, public API changes.
+- Valid evidence: an independent verifier's grade against R8-R14, local `pnpm turbo run build typecheck test` with the
+  CI filters, and GitHub check runs on the PR head. A writer's own claim never counts.
+- Next-action policy: one row at a time; three audit rounds by agents that did not write the row (correctness, security,
+  regression), then a verifier; a FAIL is fixed and re-verified before the box flips.
+- Stop: T7-T9 `[x]`, CI green on the PR head, "Round 2 final verdict: PASS" recorded below.
+
+### Round 2 Rubric
+
+| ID | Criterion | Proof |
+|---|---|---|
+| R8 | Each fix has a test that fails on `main` 186f009 and passes on the branch. | Verifier runs the test against both. Swift rows: not buildable here (no macOS runner, no Swift toolchain); the verifier checks the change by reading, and the gap is stated. |
+| R9 | Build, typecheck and tests pass with the CI filters. | `pnpm turbo run build typecheck test --filter='./packages/*' --filter=@authbox/web --filter=@authbox/extension` exit 0. |
+| R10 | Only the row's files, its tests and this plan change; no dependency, lockfile, migration or signing file. | `git diff --name-only origin/main`. |
+| R11 | Every behavior change is named in the PR body. | Verifier compares the diff to the PR body. |
+| R12 | The class is fixed, not one call site. | Verifier searches for other sites of the same defect. |
+| R13 | CI is green on the PR head. | GitHub check runs. |
+| R14 | Each row records three audit rounds with roles and what changed. | Round 2 audit log below. |
+
+### Round 2 Queue
+
+- [ ] T7: Web: a seed-derived key never sits next to a server session (`openLocalVault` for /create and /restore) | files: apps/web/lib/vault-store.ts, apps/web/lib/vault-store.test.ts, apps/web/app/(auth)/create/page.tsx, apps/web/app/(auth)/restore/page.tsx | verify: cd /home/user/authbox/apps/web && node --experimental-strip-types --test lib/vault-store.test.ts
+- [ ] T8: macOS: broker agent ids are unique and duplicate persisted ids no longer trap the broker (ported from the owner's draft PR #2) | files: apps/macos/AuthBoxMac/Features/Authorizations/AuthorizationsView.swift | verify: ! grep -q 'capabilities.count)"' /home/user/authbox/apps/macos/AuthBoxMac/Features/Authorizations/AuthorizationsView.swift && grep -q 'uniquingKeysWith' /home/user/authbox/apps/macos/AuthBoxMac/Features/Authorizations/AuthorizationsView.swift
+- [ ] T9: Final independent verifier grades R8-R14 over T7-T8 and the PR head | files: doc/00_project/initiative_10_auth_box/goal/GOAL_LOOP_PLAN.md | verify: grep -q 'Round 2 final verdict: PASS' /home/user/authbox/doc/00_project/initiative_10_auth_box/goal/GOAL_LOOP_PLAN.md
+
+### Round 2 audit log
