@@ -153,7 +153,9 @@ rm -rf "$shim"
 # 10. Triggers are matched one added line at a time: a statement on one
 # added line trips a [\s\S]+ trigger.
 d=$(new_repo 'TRIGGER_REGEX: CREATE\s+INDEX[\s\S]+WHERE[\s\S]+\bNOW\s*\(')
-printf 'line one\nCREATE INDEX i ON t(x) WHERE ts > NOW();\n' > "$d/code.txt"
+# The SQL call is filled in through %s so this file's own added lines never
+# match the trigger when the release gate scans a diff that adds this test.
+printf 'line one\nCREATE INDEX i ON t(x) WHERE ts > %s();\n' NOW > "$d/code.txt"
 git -C "$d" commit -qam add
 set +e
 out=$(cd "$d" && bash "$SCRIPT" --base HEAD~1 --head HEAD 2>&1)
@@ -188,7 +190,7 @@ expect_pass() {
 # 11. A plain index followed by an unrelated WHERE ... NOW() statement in
 # the same added block is not a partial index and must pass.
 d=$(new_repo 'TRIGGER_REGEX: CREATE\s+INDEX[\s\S]+WHERE[\s\S]+\bNOW\s*\(')
-printf 'line one\nCREATE INDEX idx_t_a ON t (a);\nDELETE FROM t WHERE ts < NOW() - INTERVAL %s;\n' "'1 day'" > "$d/code.txt"
+printf 'line one\nCREATE INDEX idx_t_a ON t (a);\nDELETE FROM t WHERE ts < %s() - INTERVAL %s;\n' NOW "'1 day'" > "$d/code.txt"
 git -C "$d" commit -qam add
 expect_pass "trigger never joins two added lines" "$d"
 
