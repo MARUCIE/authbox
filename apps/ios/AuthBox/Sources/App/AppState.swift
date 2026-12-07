@@ -176,6 +176,16 @@ final class AppState: ObservableObject {
         #endif
     }
 
+    /// An unlocked state over `store` with `vaultKey`: no Keychain read, no launch
+    /// hooks, and no sync engine (the `isSyncEnabled` default never runs `didSet`).
+    /// Hosted tests use it with `VaultStore(inMemory: true)`.
+    init(store: VaultStore, vaultKey: Data) {
+        self.store = store
+        self.vaultKey = vaultKey
+        self.vaultState = .unlocked
+        reloadItemsFromStore()
+    }
+
     // MARK: - Vault Lifecycle
 
     func createVault(mnemonic: String, masterPassword: String) throws {
@@ -239,7 +249,10 @@ final class AppState: ObservableObject {
     }
 
     /// Call after editing an existing item's fields in place, so the change syncs.
+    /// Stamps the edit time: sync pushes `updatedAt` and last-write-wins compares it.
     func didEditItem(_ item: VaultItem) {
+        item.updatedAt = Date()
+        try? store?.save()
         syncEngine?.recordLocalUpsert(id: item.id)
     }
 
@@ -250,8 +263,9 @@ final class AppState: ObservableObject {
 
     /// Pure reload of the in-memory item list from the local store. Used both at unlock
     /// and after a sync pull applies remote changes — the latter must NOT restart sync.
+    /// A pull that lands after `lockVault()` must not repopulate the list while locked.
     private func reloadItemsFromStore() {
-        guard let store else { return }
+        guard let store, vaultKey != nil else { return }
         do {
             vaultItems = try store.fetchAll()
         } catch {
@@ -441,20 +455,52 @@ final class AppState: ObservableObject {
 
 extension AppState: VaultSyncEngine.VaultBackend {
 
-    /// Serialize a local item to the same `VaultItemPayload` JSON the sync codec expects.
-    /// Returns nil if the item no longer exists locally — the engine then drops the push.
-    func localPayloadJSON(for id: UUID) -> String? {
-        guard let item = vaultItems.first(where: { $0.id == id }),
-              let data = try? JSONEncoder().encode(VaultItemPayload(from: item)) else { return nil }
-        return String(data: data, encoding: .utf8)
+    /// The stored row for a sync event. Sync reads the store, never `vaultItems`:
+    /// `lockVault()` empties the list, and an event in flight across the lock must still
+    /// see the row (a miss would insert a duplicate on pull, or drop the edit on push).
+    /// Returns nil only when no row has this id; a failed fetch throws, so callers skip
+    /// the event instead of treating the row as missing.
+    private func storedItemForSync(id: UUID) throws -> VaultItem? {
+        guard let store else { throw AuthBoxError.vaultStoreUnavailable }
+        return try store.fetch(id: id)
+    }
+
+    /// Serialize a local item to the same `VaultItemPayload` JSON the sync codec expects,
+    /// with its real edit time. Returns nil if the item no longer exists locally — the
+    /// engine then drops the push. Throws when the lookup fails, so the push stays queued.
+    func localPayload(for id: UUID) throws -> (payloadJSON: String, updatedAt: Date)? {
+        guard let item = try storedItemForSync(id: id),
+              let data = try? JSONEncoder().encode(VaultItemPayload(from: item)),
+              let json = String(data: data, encoding: .utf8) else { return nil }
+        return (json, item.updatedAt)
     }
 
     /// Apply a pulled item, honoring last-write-wins by `updatedAt`. Mutates the existing
     /// managed object in place when present, otherwise inserts a new one with the id preserved.
     /// Never re-enqueues a push (no CRUD method is called), so pulls can't loop into pushes.
     func applyRemoteUpsert(id: UUID, payloadJSON: String, updatedAt: Date?) {
+        applyRemote(id: id, payloadJSON: payloadJSON, updatedAt: updatedAt, insertIfMissing: true)
+    }
+
+    /// The server copy of an item this device pushed (`.serverRecordChanged`). Same
+    /// last-write-wins update as `applyRemoteUpsert`, but a missing row stays missing:
+    /// the item was deleted here after the push, and inserting would resurrect it.
+    func applyRemoteUpdate(id: UUID, payloadJSON: String, updatedAt: Date?) {
+        applyRemote(id: id, payloadJSON: payloadJSON, updatedAt: updatedAt, insertIfMissing: false)
+    }
+
+    /// Looks the item up through `storedItemForSync`; when that lookup fails the change is
+    /// skipped (and logged) rather than inserted as a second row with the same id.
+    private func applyRemote(id: UUID, payloadJSON: String, updatedAt: Date?, insertIfMissing: Bool) {
         guard let payload = try? JSONDecoder().decode(VaultItemPayload.self, from: Data(payloadJSON.utf8)) else { return }
-        if let existing = vaultItems.first(where: { $0.id == id }) {
+        let stored: VaultItem?
+        do {
+            stored = try storedItemForSync(id: id)
+        } catch {
+            print("Sync: skipped remote change of \(id): \(error)")
+            return
+        }
+        if let existing = stored {
             if let remoteAt = updatedAt, remoteAt < existing.updatedAt { return } // local is newer
             existing.title = payload.title
             existing.username = payload.username
@@ -466,7 +512,7 @@ extension AppState: VaultSyncEngine.VaultBackend {
             existing.otpauth = payload.otpauth
             if let remoteAt = updatedAt { existing.updatedAt = remoteAt }
             try? store?.save()
-        } else {
+        } else if insertIfMissing {
             let item = payload.toVaultItem()
             item.id = id
             if let remoteAt = updatedAt { item.updatedAt = remoteAt }
@@ -474,8 +520,16 @@ extension AppState: VaultSyncEngine.VaultBackend {
         }
     }
 
+    /// Same store lookup as `applyRemoteUpsert`, so a deletion landing after lock is kept.
     func applyRemoteDelete(id: UUID) {
-        guard let item = vaultItems.first(where: { $0.id == id }) else { return }
+        let stored: VaultItem?
+        do {
+            stored = try storedItemForSync(id: id)
+        } catch {
+            print("Sync: skipped remote delete of \(id): \(error)")
+            return
+        }
+        guard let item = stored else { return }
         vaultItems.removeAll { $0.id == id }
         try? store?.delete(item)
     }
@@ -491,12 +545,14 @@ enum AuthBoxError: LocalizedError {
     case invalidMnemonic
     case vaultLocked
     case keychainError(String)
+    case vaultStoreUnavailable
 
     var errorDescription: String? {
         switch self {
         case .invalidMnemonic: "Invalid seed phrase"
         case .vaultLocked: "Vault is locked"
         case .keychainError(let msg): "Keychain error: \(msg)"
+        case .vaultStoreUnavailable: "Vault storage is unavailable"
         }
     }
 }
