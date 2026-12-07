@@ -35,7 +35,10 @@ final class AuthorizationCenter: ObservableObject {
     private lazy var broker = AuthorizationBroker(
         engine: engine, audit: audit,
         capabilities: { [weak self] in
-            Dictionary(uniqueKeysWithValues: (self?.capabilities ?? []).map { ($0.id, $0) })
+            // uniquingKeysWith: persisted duplicate ids (from the old
+            // count-based minting) must not trap the broker on every request.
+            Dictionary((self?.capabilities ?? []).map { ($0.id, $0) },
+                       uniquingKeysWith: { first, _ in first })
         })
 
     init(engine: PolicyEngine? = nil,
@@ -112,7 +115,10 @@ final class AuthorizationCenter: ObservableObject {
                              maxRequests: Int? = nil,
                              windowSeconds: Int? = nil,
                              requireStepUp: Bool) -> IssuedAgentGrant {
-        let agentId = "agent_\(name.lowercased().replacingOccurrences(of: " ", with: "_"))_\(capabilities.count)"
+        // A random suffix, not capabilities.count: grant/revoke sequences made
+        // count-based ids collide, and duplicate ids crashed the broker's
+        // capability dictionary on every incoming request after relaunch.
+        let agentId = "agent_\(name.lowercased().replacingOccurrences(of: " ", with: "_"))_\(UUID().uuidString.prefix(8).lowercased())"
         var policies: [AgentPolicy] = []
         let stamp = Date(timeIntervalSince1970: 0)
         if !allowedItemTypes.isEmpty {
