@@ -125,7 +125,7 @@ Trigger: the owner's words relayed on 2026-12-07, "推进authbox的自动化优�
 ### Round 2 Queue
 
 - [ ] T7: Web: a seed-derived key never sits next to a server session (`openLocalVault` for /create and /restore) | files: apps/web/lib/vault-store.ts, apps/web/lib/vault-store.test.ts, apps/web/lib/vault-service.ts, apps/web/app/(auth)/create/page.tsx, apps/web/app/(auth)/restore/page.tsx | verify: cd /home/user/authbox/apps/web && node --experimental-strip-types --test lib/vault-store.test.ts
-- [ ] T8: macOS: broker agent ids are unique and duplicate persisted ids no longer trap the broker (ported from the owner's draft PR #2) | files: apps/macos/AuthBoxMac/Features/Authorizations/AuthorizationsView.swift | verify: ! grep -q 'capabilities.count)"' /home/user/authbox/apps/macos/AuthBoxMac/Features/Authorizations/AuthorizationsView.swift && grep -q 'uniquingKeysWith' /home/user/authbox/apps/macos/AuthBoxMac/Features/Authorizations/AuthorizationsView.swift
+- [x] T8: macOS: broker agent ids are unique and duplicate persisted ids no longer trap the broker (ported from the owner's draft PR #2) | files: apps/macos/AuthBoxMac/Features/Authorizations/AuthorizationsView.swift | verify: ! grep -q 'capabilities.count)"' /home/user/authbox/apps/macos/AuthBoxMac/Features/Authorizations/AuthorizationsView.swift && grep -q 'uniquingKeysWith' /home/user/authbox/apps/macos/AuthBoxMac/Features/Authorizations/AuthorizationsView.swift
 - [ ] T9: Final independent verifier grades R8-R14 over T7-T8 and the PR head | files: doc/00_project/initiative_10_auth_box/goal/GOAL_LOOP_PLAN.md | verify: grep -q 'Round 2 final verdict: PASS' /home/user/authbox/doc/00_project/initiative_10_auth_box/goal/GOAL_LOOP_PLAN.md
 
 ### Round 2 audit log
