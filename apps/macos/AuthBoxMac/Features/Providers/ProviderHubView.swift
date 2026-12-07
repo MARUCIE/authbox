@@ -13,19 +13,36 @@ final class ProviderHubViewModel: ObservableObject {
     @Published var preview: EnvImportResult?
     @Published var health: [UUID: HealthCheckResult] = [:]
     @Published var error: String?
+    /// The persistent store failed to open. The hub stays readable (an empty
+    /// in-memory store backs it) but imports are BLOCKED: secrets written into a
+    /// throwaway container would report success and vanish at quit.
+    @Published private(set) var storeUnavailable = false
 
     private let vault: VaultService
     private let importer: ProviderImportService
 
-    init(vault: VaultService? = nil) {
+    /// `makeStore` replaces the persistent-store open in tests; nil opens the real store.
+    init(vault: VaultService? = nil, makeStore: (() throws -> VaultStore)? = nil) {
         let v: VaultService
+        // Held in a local: the @Published flags below may only be written once
+        // every stored property (vault, importer) is initialized.
+        var openFailure: Error?
         if let vault { v = vault }
         else {
-            let store = (try? VaultStore()) ?? (try! VaultStore(inMemory: true))
-            v = VaultService(store: store)
+            do {
+                v = VaultService(store: try makeStore?() ?? VaultStore())
+            } catch {
+                // Read-only fallback so the window still renders; imports are refused.
+                v = VaultService(store: try! VaultStore(inMemory: true))
+                openFailure = error
+            }
         }
         self.vault = v
         self.importer = ProviderImportService(vault: v)
+        if let openFailure {
+            storeUnavailable = true
+            error = "Vault storage is unavailable: \(openFailure.localizedDescription). Imports are disabled."
+        }
         reload()
     }
 
@@ -38,6 +55,10 @@ final class ProviderHubViewModel: ObservableObject {
     }
 
     func runImport(vaultKey: Data) {
+        guard !storeUnavailable else {
+            error = "Vault storage is unavailable. Nothing was imported."
+            return
+        }
         guard let preview else { return }
         do { try importer.importCredentials(preview, vaultKey: vaultKey); self.preview = nil; reload() }
         catch { self.error = "\(error)" }
@@ -81,6 +102,9 @@ struct ProviderHubView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 importCard
+                if let err = vm.error {
+                    Text(err).font(.caption).foregroundStyle(.red)
+                }
                 if let preview = vm.preview { previewCard(preview) }
                 existingSection
             }
@@ -149,7 +173,7 @@ struct ProviderHubView: View {
                       systemImage: "lock.badge.clock")
             }
             .buttonStyle(.borderedProminent)
-            .disabled(preview.classified.isEmpty || !session.hasVaultKey)
+            .disabled(preview.classified.isEmpty || !session.hasVaultKey || vm.storeUnavailable)
         }
         .padding(16)
         .background(.tint.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))

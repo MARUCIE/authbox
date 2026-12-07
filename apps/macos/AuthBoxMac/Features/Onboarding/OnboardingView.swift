@@ -74,11 +74,9 @@ struct OnboardingView: View {
                 .frame(height: 120).border(.quaternary)
             HStack {
                 Button("Back") { step = .intro }
-                Button("Unlock vault") {
-                    provision(with: importText.trimmingCharacters(in: .whitespacesAndNewlines))
-                }
+                Button("Unlock vault") { provision(with: importText) }
                 .buttonStyle(.borderedProminent)
-                .disabled(importText.split(separator: " ").count < 12)
+                .disabled(VaultSession.normalizeMnemonic(importText).split(separator: " ").count < 12)
             }
         }
     }
@@ -100,6 +98,10 @@ struct OnboardingView: View {
     private func provision(with phrase: String) {
         do {
             try session.provisionAndUnlock(mnemonic: phrase)
+            error = nil
+        } catch VaultSessionError.invalidMnemonic {
+            // Nothing was provisioned; the user fixes the phrase and retries.
+            self.error = VaultSessionError.invalidMnemonic.errorDescription
         } catch {
             // localizedDescription reads KeychainError.errorDescription; plain
             // interpolation would leak the raw enum (e.g. keyCreationFailed("…-34018…")).
