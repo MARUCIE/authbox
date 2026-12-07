@@ -101,11 +101,24 @@ func (r *SessionRepository) DeleteByID(ctx context.Context, sessionID uuid.UUID,
 	return err
 }
 
-// TouchSession updates last_active_at for a session.
+// TouchSession updates last_active_at for a session. The write is debounced
+// in the database: it only happens when the stored value is more than a
+// minute old, so a busy client does not turn every request into an UPDATE.
 func (r *SessionRepository) TouchSession(ctx context.Context, tokenHash []byte) error {
 	_, err := r.pool.Exec(ctx,
-		`UPDATE sessions SET last_active_at = $1 WHERE token_hash = $2`,
+		`UPDATE sessions SET last_active_at = $1
+		 WHERE token_hash = $2 AND last_active_at < $1::timestamptz - INTERVAL '1 minute'`,
 		time.Now().UTC(), tokenHash,
 	)
 	return err
+}
+
+// DeleteExpired removes sessions past their expiry. Reads already filter on
+// expires_at; this keeps the table from growing without bound.
+func (r *SessionRepository) DeleteExpired(ctx context.Context) (int64, error) {
+	tag, err := r.pool.Exec(ctx, `DELETE FROM sessions WHERE expires_at < NOW()`)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
 }
