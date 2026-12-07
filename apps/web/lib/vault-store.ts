@@ -16,7 +16,15 @@ interface VaultState {
   // Actions
   setSession: (token: string, userId: string) => void;
   clearSession: () => void;
+  /** Account path only: the key unwrapped for the current server session. */
   unlockVault: (vaultKey: Uint8Array) => void;
+  /**
+   * Seed path (/create, /restore): installs a seed-derived key and drops any
+   * server session in the same update. A seed key must never sit next to a
+   * server sessionToken, or items encrypted with it get uploaded to an account
+   * whose own key cannot open them (DP-01 key-swap hazard).
+   */
+  openLocalVault: (vaultKey: Uint8Array) => void;
   lockVault: () => void;
   setItems: (items: Map<string, DecryptedVaultItem>) => void;
   addItem: (item: DecryptedVaultItem) => void;
@@ -70,6 +78,16 @@ export const useVaultStore = create<VaultState>((set) => ({
 
   unlockVault: (vaultKey) =>
     set({ vaultKey, status: 'unlocked' }),
+
+  openLocalVault: (vaultKey) =>
+    set({
+      sessionToken: null,
+      userId: null,
+      vaultKey,
+      status: 'unlocked',
+      items: new Map(),
+      lastSync: null,
+    }),
 
   lockVault: () =>
     set({ vaultKey: null, status: 'locked', items: new Map() }),

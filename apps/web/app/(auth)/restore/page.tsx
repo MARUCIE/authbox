@@ -18,7 +18,7 @@ type Step = 'seed' | 'password' | 'restoring' | 'done';
 
 export default function RestoreVaultPage() {
   const router = useRouter();
-  const unlockVault = useVaultStore((s) => s.unlockVault);
+  const openLocalVault = useVaultStore((s) => s.openLocalVault);
 
   const [step, setStep] = useState<Step>('seed');
   const [seedWords, setSeedWords] = useState<string[]>(Array(24).fill(''));
@@ -82,11 +82,11 @@ export default function RestoreVaultPage() {
     const seed = mnemonicToSeed(mnemonic, masterPassword);
     const keys = deriveAllKeys(seed);
 
-    unlockVault(keys.vaultKey);
+    openLocalVault(keys.vaultKey);
 
     setStep('done');
     setTimeout(() => router.push('/passwords'), 1500);
-  }, [seedWords, masterPassword, unlockVault, router]);
+  }, [seedWords, masterPassword, openLocalVault, router]);
 
   return (
     <>
