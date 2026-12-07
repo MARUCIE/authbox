@@ -171,9 +171,16 @@ final class AuthorizationCenter: ObservableObject {
     /// on-disk vault store so QuickConnect-imported keys are visible everywhere.
     @discardableResult
     func quickConnect(content: String, agentName: String, vaultKey: Data,
-                      importer: ProviderImportService? = nil) throws -> QuickConnectService.Outcome {
-        let imp = importer ?? ProviderImportService(
-            vault: VaultService(store: (try? VaultStore()) ?? (try! VaultStore(inMemory: true))))
+                      importer: ProviderImportService? = nil,
+                      makeStore: (() throws -> VaultStore)? = nil) throws -> QuickConnectService.Outcome {
+        // WRITE path: never fall back to a throwaway in-memory store. With that
+        // fallback a failed persistent-store open still reported "Imported N
+        // credentials" and issued an agent token, while the credentials were
+        // invisible everywhere else and vanished at quit. The open error now
+        // propagates to the caller, which shows "Quick Connect failed".
+        // `makeStore` replaces the persistent-store open in tests.
+        let imp = try importer ?? ProviderImportService(
+            vault: VaultService(store: makeStore?() ?? VaultStore()))
         let outcome = try QuickConnectService(importer: imp, registrar: self)
             .connect(content: content, agentName: agentName, vaultKey: vaultKey)
         if !brokerRunning { startBroker() }
@@ -301,8 +308,7 @@ struct AuthorizationsView: View {
             set: { if !$0 { issuedToken = nil } })) {
             Button("Copy") {
                 if let t = issuedToken {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(t, forType: .string)
+                    SecretPasteboard.copy(t)
                 }
                 issuedToken = nil; quickConnectNote = nil
             }

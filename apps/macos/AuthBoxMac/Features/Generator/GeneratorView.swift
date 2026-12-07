@@ -82,9 +82,6 @@ struct GeneratorView: View {
     }
 
     private func copy(_ s: String) {
-        #if canImport(AppKit)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(s, forType: .string)
-        #endif
+        SecretPasteboard.copy(s)
     }
 }
