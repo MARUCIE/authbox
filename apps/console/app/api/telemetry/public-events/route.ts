@@ -3,9 +3,6 @@ import { isPublicEventName } from "../../../../lib/public-telemetry-events";
 import { recordPublicEvent } from "../../../../lib/public-telemetry-store";
 import {
   MAX_BODY_BYTES,
-  MAX_LABEL_LENGTH,
-  MAX_ROUTE_LENGTH,
-  clip,
   normalizeMetadata,
   normalizeTimestamp,
   readBodyLimited
@@ -15,13 +12,13 @@ export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
 type PublicEventRequestBody = {
-  event?: string;
-  route?: string;
-  source?: string;
-  persona?: string;
-  tenant_id?: string;
+  event?: unknown;
+  route?: unknown;
+  source?: unknown;
+  persona?: unknown;
+  tenant_id?: unknown;
   metadata?: unknown;
-  ts?: string;
+  ts?: unknown;
 };
 
 export async function POST(request: Request) {
@@ -58,10 +55,11 @@ export async function POST(request: Request) {
 
   const recorded = recordPublicEvent({
     event,
-    route: clip(payload.route, MAX_ROUTE_LENGTH) ?? "/",
-    source: clip(payload.source, MAX_LABEL_LENGTH) ?? "unknown",
-    persona: clip(payload.persona, MAX_LABEL_LENGTH) ?? "unknown",
-    tenantId: clip(payload.tenant_id, MAX_LABEL_LENGTH),
+    // recordPublicEvent types and caps these labels.
+    route: payload.route,
+    source: payload.source,
+    persona: payload.persona,
+    tenantId: payload.tenant_id,
     metadata: normalizeMetadata(payload.metadata),
     ts: normalizeTimestamp(payload.ts)
   });
