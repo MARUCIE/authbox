@@ -105,4 +105,119 @@ describe("parseOtpauth", () => {
   it("returns null for a non-otpauth, non-base32 string", () => {
     expect(parseOtpauth("https://example.com")).toBeNull();
   });
+
+  it("rejects digits/period values that break the code math", () => {
+    const base = "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP";
+    // No leading integer: parseInt gives NaN, which used to mint a literal
+    // "NaN" code (digits) or throw in BigInt (period).
+    expect(parseOtpauth(`${base}&digits=abc`)).toBeNull();
+    expect(parseOtpauth(`${base}&period=abc`)).toBeNull();
+    // digits outside 1...10: a 31-bit truncated value has at most 10 digits.
+    expect(parseOtpauth(`${base}&digits=0`)).toBeNull();
+    expect(parseOtpauth(`${base}&digits=-6`)).toBeNull();
+    expect(parseOtpauth(`${base}&digits=11`)).toBeNull();
+    // period < 1 divides by zero or counts backwards; above 2^53 - 1 the two
+    // engines no longer hold the same integer.
+    expect(parseOtpauth(`${base}&period=0`)).toBeNull();
+    expect(parseOtpauth(`${base}&period=-30`)).toBeNull();
+    expect(parseOtpauth(`${base}&period=9007199254740992`)).toBeNull();
+    expect(parseOtpauth(`${base}&period=99999999999999999999`)).toBeNull();
+  });
+
+  it("keeps uncommon but working digits/period values (stored items re-parse every render)", () => {
+    const base = "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP";
+    const at = new Date(1111111109 * 1000);
+    // Expected codes are what parseOtpauth produced before input validation
+    // existed, cross-checked against an independent node:crypto HOTP.
+    const cases: [string, string][] = [
+      ["period=600", "337080"],
+      ["period=3600", "173554"],
+      ["digits=9", "733071271"],
+      ["digits=10", "1733071271"],
+      ["digits=5", "71271"],
+      ["digits=1", "1"],
+    ];
+    for (const [q, code] of cases) {
+      const p = parseOtpauth(`${base}&${q}`);
+      expect(p, q).not.toBeNull();
+      expect(totpCode(p!, at), q).toBe(code);
+    }
+    expect(parseOtpauth(`${base}&period=9007199254740991`)).not.toBeNull();
+  });
+
+  it("reads the leading integer of a digits/period value, as it always has", () => {
+    // Saved URIs such as period=30s showed a code before; they must keep it.
+    const base = "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP";
+    expect(parseOtpauth(`${base}&digits=8abc`)!.digits).toBe(8);
+    expect(parseOtpauth(`${base}&digits=6.5`)!.digits).toBe(6);
+    expect(parseOtpauth(`${base}&digits=%2B8`)!.digits).toBe(8);
+    expect(parseOtpauth(`${base}&period=30s`)!.period).toBe(30);
+  });
+
+  it("treats an empty digits/period value as absent (default)", () => {
+    const p = parseOtpauth("otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&digits=&period=")!;
+    expect(p).not.toBeNull();
+    expect(p.digits).toBe(6);
+    expect(p.period).toBe(30);
+  });
+
+  it("parsed URIs reproduce the RFC 6238 vectors (valid input unchanged)", () => {
+    const secret = base32Encode(SEEDS.SHA1);
+    const p = parseOtpauth(
+      `otpauth://totp/Example:alice?secret=${secret}&digits=8&period=30&algorithm=SHA1`,
+    )!;
+    expect(p.digits).toBe(8);
+    expect(p.period).toBe(30);
+    expect(totpCode(p, new Date(59 * 1000))).toBe("94287082");
+    expect(totpCode(p, new Date(1111111109 * 1000))).toBe("07081804");
+  });
+
+  it("survives malformed %-encoding in the label instead of throwing", () => {
+    const p = parseOtpauth("otpauth://totp/%E0%A4%A?secret=JBSWY3DPEHPK3PXP");
+    expect(p).not.toBeNull();
+    expect(p!.secret).toEqual(base32Decode("JBSWY3DPEHPK3PXP"));
+    expect(p!.account).toBe("%E0%A4%A");
+  });
+});
+
+describe("base32Decode canonical-form checks", () => {
+  it("rejects embedded padding", () => {
+    expect(base32Decode("JB=SW")).toBeNull();
+    expect(base32Decode("MZXW6YTB=OI")).toBeNull();
+  });
+
+  it("rejects input that is only padding", () => {
+    expect(base32Decode("====")).toBeNull();
+  });
+
+  it("ignores non-zero leftover bits, as other authenticators do", () => {
+    // Provider-random secrets whose length is not a multiple of 8 often end in
+    // a character with low bits set. Servers decode them by dropping those
+    // bits, and such secrets already sit in vaults and are re-parsed on every
+    // render, so they must keep decoding to the same bytes.
+    expect(base32Decode("MZXW7")).toEqual(enc("foo"));
+    expect(base32Decode("MZXW7")).toEqual(base32Decode("MZXW6"));
+    expect(base32Decode("JBSWY3DPEHPK3PXPABCD")).toEqual(
+      base32Decode("JBSWY3DPEHPK3PXPABCA"),
+    );
+    expect(base32Decode("JBSWY3DPEHPK3PXPJBSWY3DPEH")).not.toBeNull();
+  });
+
+  it("a stored non-canonical 20-char secret still produces a code", () => {
+    const stored = parseOtpauth(
+      "otpauth://totp/Acme:alice?secret=JBSWY3DPEHPK3PXPABCD&issuer=Acme",
+    );
+    expect(stored).not.toBeNull();
+    const canonical = parseOtpauth(
+      "otpauth://totp/Acme:alice?secret=JBSWY3DPEHPK3PXPABCA&issuer=Acme",
+    )!;
+    const at = new Date(1111111109 * 1000);
+    expect(totpCode(stored!, at)).toMatch(/^[0-9]{6}$/);
+    expect(totpCode(stored!, at)).toBe(totpCode(canonical, at));
+  });
+
+  it("still accepts trailing padding, spaces, dashes, and lowercase", () => {
+    expect(base32Decode("MZXW 6YTB-OI======")).toEqual(enc("foobar"));
+    expect(base32Decode("mzxw6ytboi")).toEqual(enc("foobar"));
+  });
 });
