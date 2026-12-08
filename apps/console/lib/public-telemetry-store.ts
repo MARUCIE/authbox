@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { isPublicEventName, type PublicEventName } from "./public-telemetry-events";
+import { MAX_LABEL_LENGTH, MAX_ROUTE_LENGTH, clip } from "./public-telemetry-input";
 
 export type PublicTelemetryEvent = {
   id: string;
@@ -79,6 +80,18 @@ const tenantCounters: TelemetryMapCounter = Object.create(null);
 const events: PublicTelemetryEvent[] = [];
 let loadedFromDisk = false;
 
+// Every label becomes a counter key, a kept event and a log line, and callers
+// pass client-controlled values (a JSON body, a page's query string, where a
+// repeated key is an array), so the store types and caps them for all callers.
+function normalizeLabels(input: { route?: unknown; source?: unknown; persona?: unknown; tenantId?: unknown }) {
+  return {
+    route: normalizeRoute(clip(input.route, MAX_ROUTE_LENGTH)),
+    source: clip(input.source, MAX_LABEL_LENGTH) ?? "unknown",
+    persona: clip(input.persona, MAX_LABEL_LENGTH) ?? "unknown",
+    tenant_id: clip(input.tenantId, MAX_LABEL_LENGTH) ?? DEFAULT_TENANT_ID
+  };
+}
+
 function normalizeRoute(route?: string): string {
   if (!route) {
     return "/";
@@ -141,10 +154,10 @@ function ensureLoadedFromDisk() {
           !parsed ||
           !parsed.event ||
           !isPublicEventName(parsed.event) ||
-          !parsed.route ||
-          !parsed.source ||
-          !parsed.persona ||
-          !parsed.ts
+          typeof parsed.route !== "string" ||
+          typeof parsed.source !== "string" ||
+          typeof parsed.persona !== "string" ||
+          typeof parsed.ts !== "string"
         ) {
           continue;
         }
@@ -152,10 +165,7 @@ function ensureLoadedFromDisk() {
         applyEvent({
           id: parsed.id || crypto.randomUUID(),
           event: parsed.event,
-          route: parsed.route,
-          source: parsed.source,
-          persona: parsed.persona,
-          tenant_id: parsed.tenant_id || DEFAULT_TENANT_ID,
+          ...normalizeLabels({ ...parsed, tenantId: parsed.tenant_id }),
           ts: parsed.ts,
           metadata: parsed.metadata
         });
@@ -168,24 +178,60 @@ function ensureLoadedFromDisk() {
   }
 }
 
-function persistEvent(eventRecord: PublicTelemetryEvent) {
+// Persistence is batched: a request only queues its line, and the queue is
+// written with one append per flush instead of a blocking mkdir/stat/append
+// per event. The write stays synchronous so it can also run from the process
+// "exit" handler, where asynchronous I/O never completes.
+export const FLUSH_DELAY_MS = 250;
+// A burst that fills the queue is written at once, so memory stays bounded.
+export const MAX_PENDING_LINES = 1000;
+let pendingLines: string[] = [];
+let flushTimer: ReturnType<typeof setTimeout> | null = null;
+let exitHookInstalled = false;
+
+function flushPendingLines() {
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  if (pendingLines.length === 0) {
+    return;
+  }
+  const batch = pendingLines.join("");
+  pendingLines = [];
   try {
     fs.mkdirSync(path.dirname(telemetryFilePath), { recursive: true });
     if (fs.existsSync(telemetryFilePath) && fs.statSync(telemetryFilePath).size >= MAX_LOG_BYTES) {
       fs.renameSync(telemetryFilePath, `${telemetryFilePath}.1`);
     }
-    fs.appendFileSync(telemetryFilePath, `${JSON.stringify(eventRecord)}\n`, "utf-8");
+    fs.appendFileSync(telemetryFilePath, batch, "utf-8");
   } catch {
     // Ignore persistence failures to keep business flow unaffected.
   }
 }
 
+function persistEvent(eventRecord: PublicTelemetryEvent) {
+  pendingLines.push(`${JSON.stringify(eventRecord)}\n`);
+  if (!exitHookInstalled) {
+    exitHookInstalled = true;
+    process.once("exit", flushPendingLines);
+  }
+  if (pendingLines.length >= MAX_PENDING_LINES) {
+    flushPendingLines();
+    return;
+  }
+  if (!flushTimer) {
+    flushTimer = setTimeout(flushPendingLines, FLUSH_DELAY_MS);
+    flushTimer.unref?.();
+  }
+}
+
 export function recordPublicEvent(input: {
   event: PublicEventName;
-  route?: string;
-  source?: string;
-  persona?: string;
-  tenantId?: string;
+  route?: unknown;
+  source?: unknown;
+  persona?: unknown;
+  tenantId?: unknown;
   metadata?: Record<string, string>;
   ts?: string;
 }): PublicTelemetryEvent {
@@ -194,10 +240,7 @@ export function recordPublicEvent(input: {
   const eventRecord: PublicTelemetryEvent = {
     id: crypto.randomUUID(),
     event: input.event,
-    route: normalizeRoute(input.route),
-    source: input.source || "unknown",
-    persona: input.persona || "unknown",
-    tenant_id: input.tenantId || DEFAULT_TENANT_ID,
+    ...normalizeLabels(input),
     ts: input.ts || new Date().toISOString(),
     metadata: input.metadata
   };

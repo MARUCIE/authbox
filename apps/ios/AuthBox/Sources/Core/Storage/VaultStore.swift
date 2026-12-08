@@ -12,11 +12,12 @@ final class VaultStore {
     private let modelContainer: ModelContainer
     private let modelContext: ModelContext
 
-    init() throws {
+    /// `inMemory` keeps the store off disk (hosted tests); the app uses the on-disk store.
+    init(inMemory: Bool = false) throws {
         let schema = Schema([VaultItem.self])
         let config = ModelConfiguration(
             schema: schema,
-            isStoredInMemoryOnly: false,
+            isStoredInMemoryOnly: inMemory,
             groupContainer: .none,  // DEV: restore .identifier("group.com.authbox.shared") when paid team is active
             // Zero-knowledge invariant: the local SwiftData store must NEVER mirror to CloudKit.
             // `cloudKitDatabase` defaults to `.automatic`, which silently turns on
@@ -37,6 +38,15 @@ final class VaultStore {
             sortBy: [SortDescriptor(\.updatedAt, order: .reverse)]
         )
         return try modelContext.fetch(descriptor)
+    }
+
+    /// The stored item with this id, independent of any in-memory list.
+    func fetch(id targetID: UUID) throws -> VaultItem? {
+        var descriptor = FetchDescriptor<VaultItem>(
+            predicate: #Predicate<VaultItem> { item in item.id == targetID }
+        )
+        descriptor.fetchLimit = 1
+        return try modelContext.fetch(descriptor).first
     }
 
     func search(_ query: String) throws -> [VaultItem] {

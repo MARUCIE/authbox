@@ -327,6 +327,10 @@ func (r *fakeSessionRepo) TouchSession(_ context.Context, _ []byte) error {
 	return nil
 }
 
+func (r *fakeSessionRepo) DeleteExpired(_ context.Context) (int64, error) {
+	return 0, nil
+}
+
 type testSRPClientState struct {
 	privateA *big.Int
 	publicA  []byte

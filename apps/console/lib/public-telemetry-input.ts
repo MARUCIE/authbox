@@ -41,13 +41,25 @@ export function normalizeMetadata(input: unknown): Record<string, string> | unde
   return entries.length === 0 ? undefined : Object.fromEntries(entries);
 }
 
-/** A client timestamp is kept only if it parses; otherwise the server's time is used. */
-export function normalizeTimestamp(value: unknown): string | undefined {
+// A client clock may lag by up to a week (queued offline events) or run a
+// minute fast; anything further out would skew the dashboard's time windows
+// and trend buckets.
+export const MAX_TIMESTAMP_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+export const MAX_TIMESTAMP_LEAD_MS = 60 * 1000;
+
+/**
+ * A client timestamp is kept only if it parses and falls within
+ * [now - 7 days, now + 60 s]; otherwise (undefined) the server's time is used.
+ */
+export function normalizeTimestamp(value: unknown, nowMs: number = Date.now()): string | undefined {
   if (typeof value !== "string" || value.length > 40) {
     return undefined;
   }
   const at = Date.parse(value);
-  return Number.isNaN(at) ? undefined : new Date(at).toISOString();
+  if (Number.isNaN(at) || at < nowMs - MAX_TIMESTAMP_AGE_MS || at > nowMs + MAX_TIMESTAMP_LEAD_MS) {
+    return undefined;
+  }
+  return new Date(at).toISOString();
 }
 
 /**
@@ -80,4 +92,33 @@ export async function readBodyLimited(body: ReadableStream<Uint8Array> | null, m
     at += chunk.byteLength;
   }
   return new TextDecoder().decode(joined);
+}
+
+// Next.js hands a repeated query key (?a=1&a=2) to a page as an array.
+type SearchParamValue = string | string[] | undefined;
+
+export type NewPlatformSearchParams = {
+  created?: SearchParamValue;
+  error?: SearchParamValue;
+  source?: SearchParamValue;
+  tenant_id?: SearchParamValue;
+};
+
+function singleValue(value: SearchParamValue): string | undefined {
+  return typeof value === "string" && value ? value : undefined;
+}
+
+/**
+ * What /platforms/new reads from its query string. Only a single string value
+ * counts; a repeated key falls back to the default. Next.js has already
+ * URL-decoded each value, so `error` is shown as given: decoding it again would
+ * throw a URIError on text like "%zz" and fail the page. Length caps are left
+ * to recordPublicEvent, which applies them to every caller.
+ */
+export function readNewPlatformSearchParams(params?: NewPlatformSearchParams) {
+  return {
+    source: singleValue(params?.source) ?? "direct",
+    tenantId: singleValue(params?.tenant_id) ?? "public",
+    errorMessage: singleValue(params?.error) ?? ""
+  };
 }

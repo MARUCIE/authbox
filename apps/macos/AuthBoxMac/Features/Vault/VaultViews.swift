@@ -10,17 +10,23 @@ import SwiftUI
 final class VaultViewModel: ObservableObject {
     @Published var items: [VaultItem] = []
     @Published var error: String?
+    /// The persistent store failed to open. The list stays readable (an empty
+    /// in-memory store backs it) but adding is BLOCKED: a secret written into a
+    /// throwaway container would report success and vanish at quit.
+    @Published private(set) var storeUnavailable = false
     let service: VaultService
 
-    init(service: VaultService? = nil) {
+    /// `makeStore` replaces the persistent-store open in tests; nil opens the real store.
+    init(service: VaultService? = nil, makeStore: (() throws -> VaultStore)? = nil) {
         if let service {
             self.service = service
         } else {
-            do { self.service = VaultService(store: try VaultStore()) }
+            do { self.service = VaultService(store: try makeStore?() ?? VaultStore()) }
             catch {
-                // Fall back to an in-memory store so the app stays usable; surface it.
+                // Read-only fallback so the window still renders; writes are refused.
                 self.service = VaultService(store: try! VaultStore(inMemory: true))
-                self.error = "Persistent store unavailable: \(error)"
+                self.storeUnavailable = true
+                self.error = "Vault storage is unavailable: \(error.localizedDescription). Adding items is disabled."
             }
         }
         reload()
@@ -29,6 +35,10 @@ final class VaultViewModel: ObservableObject {
     func reload() { items = (try? service.list()) ?? [] }
 
     func add(title: String, username: String, url: String, secret: VaultSecret, vaultKey: Data) {
+        guard !storeUnavailable else {
+            error = "Vault storage is unavailable. The item was not saved."
+            return
+        }
         do { try service.add(title: title, username: username, urlString: url,
                              secret: secret, vaultKey: vaultKey); reload() }
         catch { self.error = "\(error)" }
@@ -71,6 +81,7 @@ struct VaultListView: View {
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button { showingAdd = true } label: { Label("Add", systemImage: "plus") }
+                    .disabled(vm.storeUnavailable)
             }
         }
         .sheet(isPresented: $showingAdd) {
@@ -177,9 +188,6 @@ struct ItemDetailView: View {
     }
 
     private func copy(_ s: String) {
-        #if canImport(AppKit)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(s, forType: .string)
-        #endif
+        SecretPasteboard.copy(s)
     }
 }
