@@ -262,6 +262,22 @@ describe('PolicyEngine step_up with rate_limit', () => {
     expect(exhausted.reason).toBe('Rate limit exceeded: 2 requests per 3600s');
   });
 
+  it('carries on a step-up decision only the fields commitStepUp reads', () => {
+    const engine = new PolicyEngine();
+    const highLimit = policy({ ...limit, id: 'high', priority: 20 });
+    const pending = engine.evaluate([highLimit, stepUp, limit], request);
+
+    expect(Object.keys(pending).sort()).toEqual([
+      'allowed',
+      'appliedPolicies',
+      'approvalTimeoutMs',
+      'chargedWindows',
+      'pendingApprovalId',
+      'reason',
+    ]);
+    expect(Object.keys(pending.chargedWindows ?? {})).toEqual(['high']);
+  });
+
   it('refuses the approved step-up when the budget ran out while it was pending', () => {
     const engine = new PolicyEngine();
     const first = engine.evaluate([stepUp, limit], request);
@@ -438,5 +454,161 @@ describe('PolicyEngine step_up prompt cap', () => {
     engine.resolveApproval(first.id, false);
     expect(ask(engine, 'agent-1').pendingApprovalId).toBeDefined();
     for (const p of engine.getPendingApprovals()) engine.resolveApproval(p.id, false);
+  });
+});
+
+describe('PolicyEngine step_up commit across a rate-limit window rollover', () => {
+  const request = { agentId: 'agent-1', action: 'read' as const, itemId: 'GitHub' };
+  const stepUp = policy({ id: 'stepup', policyType: 'step_up', priority: 10, rules: { requireApproval: true } });
+  // Ranked above the step-up, so evaluate() charges it before asking.
+  const limit = policy({
+    id: 'limit',
+    policyType: 'rate_limit',
+    priority: 20,
+    rules: { maxRequests: 2, windowSeconds: 60 },
+  });
+  const limitOnly = [limit];
+
+  function withFakeTimers(run: () => void): void {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    try {
+      run();
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  it('refuses the approved call when its charge expired and the new window is full', () => {
+    withFakeTimers(() => {
+      const engine = new PolicyEngine();
+      const pending = engine.evaluate([stepUp, limit], request);
+      expect(pending.pendingApprovalId).toBeDefined();
+
+      vi.advanceTimersByTime(61_000);
+      expect(engine.evaluate(limitOnly, request).allowed).toBe(true);
+      expect(engine.evaluate(limitOnly, request).allowed).toBe(true);
+
+      expect(engine.commitStepUp([stepUp, limit], request, pending)).toEqual({
+        allowed: false,
+        reason: 'Rate limit exceeded: 2 requests per 60s',
+        appliedPolicies: ['limit'],
+      });
+    });
+  });
+
+  it('charges the approved call in the new window when its charge expired', () => {
+    withFakeTimers(() => {
+      const engine = new PolicyEngine();
+      const pending = engine.evaluate([stepUp, limit], request);
+
+      vi.advanceTimersByTime(61_000);
+      expect(engine.evaluate(limitOnly, request).allowed).toBe(true);
+      expect(engine.commitStepUp([stepUp, limit], request, pending).allowed).toBe(true);
+
+      // 1 other call + the approved one fill the new window.
+      expect(engine.evaluate(limitOnly, request)).toMatchObject({
+        allowed: false,
+        reason: 'Rate limit exceeded: 2 requests per 60s',
+      });
+    });
+  });
+
+  it('charges the approved call when its window expired and no call opened a new one', () => {
+    withFakeTimers(() => {
+      const engine = new PolicyEngine();
+      const pending = engine.evaluate([stepUp, limit], request);
+
+      vi.advanceTimersByTime(61_000);
+      expect(engine.commitStepUp([stepUp, limit], request, pending).allowed).toBe(true);
+      expect(engine.evaluate(limitOnly, request).allowed).toBe(true);
+      expect(engine.evaluate(limitOnly, request).allowed).toBe(false);
+    });
+  });
+
+  it('does not charge the approved call again while its charge is in the current window', () => {
+    withFakeTimers(() => {
+      const engine = new PolicyEngine();
+      const pending = engine.evaluate([stepUp, limit], request);
+
+      vi.advanceTimersByTime(30_000);
+      expect(engine.evaluate(limitOnly, request).allowed).toBe(true);
+      // The window is full, but one of its two charges is this request's own.
+      expect(engine.commitStepUp([stepUp, limit], request, pending).allowed).toBe(true);
+      expect(engine.evaluate(limitOnly, request).allowed).toBe(false);
+
+      vi.advanceTimersByTime(30_000);
+      expect(engine.evaluate(limitOnly, request).allowed).toBe(true);
+    });
+  });
+
+  it('judges the approved call as new when windowSeconds changed while it was pending', () => {
+    withFakeTimers(() => {
+      const engine = new PolicyEngine();
+      const pending = engine.evaluate([stepUp, limit], request);
+
+      // Same limit, longer window: the window the call was charged in is replaced.
+      const longer = { ...limit, rules: { maxRequests: 2, windowSeconds: 120 } };
+      vi.advanceTimersByTime(10_000);
+      expect(engine.evaluate([longer], request).allowed).toBe(true);
+      expect(engine.evaluate([longer], request).allowed).toBe(true);
+
+      expect(engine.commitStepUp([stepUp, longer], request, pending)).toEqual({
+        allowed: false,
+        reason: 'Rate limit exceeded: 2 requests per 120s',
+        appliedPolicies: ['limit'],
+      });
+    });
+  });
+
+  it('judges the approved call at one moment when its window ends during the commit', () => {
+    withFakeTimers(() => {
+      const engine = new PolicyEngine();
+      const pending = engine.evaluate([stepUp, limit], request);
+      expect(engine.evaluate(limitOnly, request).allowed).toBe(true);
+
+      // Lowered to 1 while pending: the other call already uses it up in this window.
+      const lowered = { ...limit, rules: { maxRequests: 1, windowSeconds: 60 } };
+      // The clock crosses the window end between two reads inside one commit.
+      const now = vi.spyOn(Date, 'now').mockReturnValueOnce(59_999).mockReturnValue(60_000);
+      try {
+        // Judged at 59_999, inside the window its charge landed in, where the
+        // other call fills the lowered limit. Reading the clock again for the
+        // check would find no window and let the call through uncharged.
+        expect(engine.commitStepUp([stepUp, lowered], request, pending)).toEqual({
+          allowed: false,
+          reason: 'Rate limit exceeded: 1 requests per 60s',
+          appliedPolicies: ['limit'],
+        });
+      } finally {
+        now.mockRestore();
+      }
+    });
+  });
+
+  it('charges the approved call in the window it was judged in when that window ends during the commit', () => {
+    withFakeTimers(() => {
+      const engine = new PolicyEngine();
+      // Ranked below the step-up, so evaluate() only checks it and the commit charges it.
+      const deferred = { ...limit, priority: 5 };
+      const pending = engine.evaluate([stepUp, deferred], request);
+      expect(pending.chargedWindows).toEqual({});
+      expect(engine.evaluate([deferred], request).allowed).toBe(true);
+
+      // The clock crosses the window end between two reads inside one commit.
+      const now = vi.spyOn(Date, 'now').mockReturnValueOnce(59_999).mockReturnValue(60_000);
+      try {
+        expect(engine.commitStepUp([stepUp, deferred], request, pending).allowed).toBe(true);
+      } finally {
+        now.mockRestore();
+      }
+
+      // Judged and charged at 59_999, so the window opening at 60_000 is empty.
+      // Charging on a second clock reading would put the call in that new window.
+      vi.setSystemTime(60_000);
+      expect(engine.evaluate([deferred], request).allowed).toBe(true);
+      expect(engine.evaluate([deferred], request).allowed).toBe(true);
+      expect(engine.evaluate([deferred], request).allowed).toBe(false);
+    });
   });
 });

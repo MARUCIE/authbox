@@ -17,13 +17,28 @@ export interface AccessDecision {
   /** How long to wait for the step-up approval, from the policy's approvalTimeoutSeconds. */
   approvalTimeoutMs?: number;
   /**
-   * On a step-up decision: the rate_limit policies ranked below the step-up,
-   * which evaluate() only checked. commitStepUp charges them on approval.
+   * On a step-up decision: for each rate_limit policy evaluate() charged, the
+   * id of the window the charge landed in. commitStepUp discounts that charge
+   * only while the same window is still current.
    */
-  deferredPolicyIds?: string[];
+  chargedWindows?: Record<string, number>;
 }
 
-type PolicyResult = { allowed: boolean; reason: string; pendingApprovalId?: string };
+type PolicyResult = {
+  allowed: boolean;
+  reason: string;
+  pendingApprovalId?: string;
+  /** Set when a rate limit was charged: the id of the window it counted in. */
+  chargedWindowId?: number;
+};
+
+interface RateLimitCounter {
+  count: number;
+  windowStart: number;
+  windowMs: number;
+  /** Unique per window, so a charge can tell its own window from a later one. */
+  windowId: number;
+}
 
 const DEFAULT_APPROVAL_TIMEOUT_SECONDS = 60;
 /** Longest step-up wait a policy may ask for; also keeps the delay inside setTimeout's range. */
@@ -65,7 +80,8 @@ function byPriority(policies: AgentPolicy[]): AgentPolicy[] {
 
 export class PolicyEngine {
   /** Keyed by `${policyId}\u0000${agentId}`: each rate_limit policy keeps its own window. */
-  private rateLimitCounters = new Map<string, { count: number; windowStart: number; windowMs: number }>();
+  private rateLimitCounters = new Map<string, RateLimitCounter>();
+  private nextWindowId = 1;
   private pendingApprovals = new Map<string, PendingApproval>();
 
   /** Callback invoked when step-up approval is needed. Set by the MCP server. */
@@ -83,7 +99,7 @@ export class PolicyEngine {
     }
 
     const applied: string[] = [];
-    const deferred: string[] = [];
+    const chargedWindows: Record<string, number> = {};
     let stepUp: { pendingApprovalId: string; approvalTimeoutMs: number } | undefined;
 
     for (const policy of enabled) {
@@ -95,7 +111,7 @@ export class PolicyEngine {
         ? this.checkRateLimit(policy.id, request.agentId, policy.rules, 'check')
         : this.evaluatePolicy(policy, request);
       applied.push(policy.id);
-      if (defer) deferred.push(policy.id);
+      if (result.chargedWindowId !== undefined) chargedWindows[policy.id] = result.chargedWindowId;
 
       if (result.allowed) continue;
 
@@ -121,7 +137,7 @@ export class PolicyEngine {
         allowed: false,
         reason: 'Step-up approval required',
         appliedPolicies: applied,
-        deferredPolicyIds: deferred,
+        chargedWindows,
         ...stepUp,
       };
     }
@@ -135,9 +151,10 @@ export class PolicyEngine {
    * wait up to a day, and in that time a time window may close or the user may
    * narrow or disable a policy. Step-up policies are skipped, so this never
    * asks again. Rate limits are charged at most once per request: one charged
-   * by evaluate() is only checked with this request already counted; one
-   * deferred, or added since, is charged here, and only when every policy
-   * passes.
+   * by evaluate() in the window that is still current is only checked with
+   * this request already counted; one deferred, added since, or whose charge
+   * expired with its window is judged as a new request and charged here, and
+   * only when every policy passes.
    */
   commitStepUp(
     policies: AgentPolicy[],
@@ -155,6 +172,9 @@ export class PolicyEngine {
 
     const applied: string[] = [];
     const toCharge: AgentPolicy[] = [];
+    // One clock reading for the whole commit, so a window that ends mid-commit
+    // cannot be live when the charge is matched and gone when it is checked.
+    const now = Date.now();
 
     for (const policy of enabled) {
       applied.push(policy.id);
@@ -162,13 +182,14 @@ export class PolicyEngine {
       if (policy.policyType === 'step_up') {
         continue;
       } else if (policy.policyType === 'rate_limit') {
-        const charged =
-          pending.appliedPolicies.includes(policy.id) &&
-          !pending.deferredPolicyIds?.includes(policy.id);
+        const chargedWindowId = pending.chargedWindows?.[policy.id];
+        const counted =
+          chargedWindowId !== undefined &&
+          this.liveCounter(policy.id, request.agentId, policy.rules, now)?.windowId === chargedWindowId;
         result = this.checkRateLimit(
-          policy.id, request.agentId, policy.rules, charged ? 'counted' : 'check',
+          policy.id, request.agentId, policy.rules, counted ? 'counted' : 'check', now,
         );
-        if (!charged) toCharge.push(policy);
+        if (!counted) toCharge.push(policy);
       } else {
         result = this.evaluatePolicy(policy, request);
       }
@@ -178,7 +199,7 @@ export class PolicyEngine {
     }
 
     for (const policy of toCharge) {
-      this.checkRateLimit(policy.id, request.agentId, policy.rules, 'charge');
+      this.checkRateLimit(policy.id, request.agentId, policy.rules, 'charge', now);
     }
     return { allowed: true, reason: 'Step-up approval granted by user', appliedPolicies: applied };
   }
@@ -278,27 +299,35 @@ export class PolicyEngine {
 
   /**
    * `charge` counts the request when it fits. `check` only asks whether it
-   * would fit. `counted` asks whether a request already charged still fits,
-   * for a limit lowered after it was charged. The last two change no counter.
+   * would fit. `counted` asks whether a request already charged in the live
+   * window still fits, for a limit lowered after it was charged; the caller
+   * must have matched that charge to the live window. The last two change no
+   * counter. A charge reports the id of the window it counted in. `now` is
+   * the moment judged; a caller that matched a charge passes the same reading.
    */
   private checkRateLimit(
     policyId: string,
     agentId: string,
     rules: PolicyRules,
     mode: 'charge' | 'check' | 'counted',
-  ): { allowed: boolean; reason: string } {
+    now: number = Date.now(),
+  ): PolicyResult {
     if (!rules.maxRequests || !rules.windowSeconds) {
       return { allowed: true, reason: 'No rate limit configured' };
     }
 
-    const now = Date.now();
-    const windowMs = rules.windowSeconds * 1000;
-    const key = `${policyId}\u0000${agentId}`;
-    const counter = this.rateLimitCounters.get(key);
+    const counter = this.liveCounter(policyId, agentId, rules, now);
 
-    if (!counter || now - counter.windowStart >= counter.windowMs || counter.windowMs !== windowMs) {
-      if (mode === 'charge') this.rateLimitCounters.set(key, { count: 1, windowStart: now, windowMs });
-      return { allowed: true, reason: 'Rate limit check passed' };
+    if (!counter) {
+      if (mode !== 'charge') return { allowed: true, reason: 'Rate limit check passed' };
+      const windowId = this.nextWindowId++;
+      this.rateLimitCounters.set(`${policyId}\u0000${agentId}`, {
+        count: 1,
+        windowStart: now,
+        windowMs: rules.windowSeconds * 1000,
+        windowId,
+      });
+      return { allowed: true, reason: 'Rate limit check passed', chargedWindowId: windowId };
     }
 
     const used = mode === 'counted' ? counter.count - 1 : counter.count;
@@ -306,8 +335,28 @@ export class PolicyEngine {
       return { allowed: false, reason: `Rate limit exceeded: ${rules.maxRequests} requests per ${rules.windowSeconds}s` };
     }
 
-    if (mode === 'charge') counter.count++;
-    return { allowed: true, reason: 'Rate limit check passed' };
+    if (mode !== 'charge') return { allowed: true, reason: 'Rate limit check passed' };
+    counter.count++;
+    return { allowed: true, reason: 'Rate limit check passed', chargedWindowId: counter.windowId };
+  }
+
+  /**
+   * The counter of the window open at `now` for this policy and agent, or
+   * undefined when none is: never opened, ended, or opened under a different
+   * window length.
+   */
+  private liveCounter(
+    policyId: string,
+    agentId: string,
+    rules: PolicyRules,
+    now: number,
+  ): RateLimitCounter | undefined {
+    if (!rules.windowSeconds) return undefined;
+    const counter = this.rateLimitCounters.get(`${policyId}\u0000${agentId}`);
+    if (!counter) return undefined;
+    const windowMs = rules.windowSeconds * 1000;
+    if (now - counter.windowStart >= counter.windowMs || counter.windowMs !== windowMs) return undefined;
+    return counter;
   }
 
   private checkTimeWindow(rules: PolicyRules): { allowed: boolean; reason: string } {
