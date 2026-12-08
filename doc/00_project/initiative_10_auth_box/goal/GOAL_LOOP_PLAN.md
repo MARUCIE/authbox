@@ -231,3 +231,32 @@ Round 2 final verdict: PASS (T8 not compiled; see the gap above).
   enumeration, A12 409 revision conflict, A16 iOS funds path, A18 derivePassword, A19 Arweave AAD, A20 iOS RNG and
   keychain, A24 biometric restore, A25 generator, A28 console admin gate, A31 DP-01, A32 derive dialog, A35 leftovers.
   The next.js upgrade commit 58db72b is a dependency change and was skipped.
+
+## Round 4 (2026-12-08): known low gaps from round 3
+
+Goal: close the round 3 gaps that need no owner decision, with the same contract (R8-R14): tests that fail on the
+old code, three audit rounds per group, an independent verifier, CI green. No merge, keys, signing, deploys or
+dependency upgrades.
+
+- [x] Q1 D2 rate limit across a window rollover: a step-up approval charged in a window that has since ended is
+      judged as a new request in the current window (refused when that window is full, otherwise charged once).
+      `AccessDecision` gains the optional `chargedWindows`; one clock reading per commit.
+- [x] Q2 D4 console telemetry: the queue is flushed on SIGTERM, SIGINT and `beforeExit` as well as `exit`; the log
+      rotates before a line would take it past `MAX_LOG_BYTES`. SIGKILL, crashes and power loss still lose queued
+      events.
+- [x] Q3 turbo TS6053: `@authbox/web#typecheck` now depends on `@authbox/web#build`;
+      `scripts/turbo_typecheck_order_check.mjs` locks it and runs in the CI TypeScript job.
+
+### Round 4 behavior changes
+
+- Q1: an approved step-up whose rate-limit charge expired is refused or charged in the new window (before: let
+  through at max+1, or uncharged). A pending decision without `chargedWindows` is treated as uncharged.
+- Q2: with no other SIGTERM/SIGINT listener the process still ends by that signal, after the queue is written; with
+  the app's own listener the store only flushes. A burst over about twice `MAX_LOG_BYTES` keeps the newest events.
+- Q3: `turbo run typecheck` for web alone now builds web first (slower without the turbo cache).
+
+### Still open
+
+- D5 legacy iOS records without `updatedAt`, D6 shared macOS failed-auth audit cap: Swift, no toolchain here.
+- Everything under "Round 3 open items for the owner" and DP-01..DP-04.
+
