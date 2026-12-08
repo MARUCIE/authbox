@@ -153,4 +153,303 @@ test("events still pending are written when the process exits", () => {
   assert.deepEqual(readLines(exitFile).map((line) => JSON.parse(line).route), ["/x", "/y"]);
 });
 
+// The signal children keep themselves alive with a timer, so a swallowed
+// signal would never end them: the timeout turns that into a failed assertion
+// (death by SIGKILL) instead of a hung suite.
+const CHILD_TIMEOUT_MS = 20_000;
+
+function runChild(script: string, file: string) {
+  return spawnSync(
+    process.execPath,
+    ["--experimental-strip-types", "--no-warnings", "--import", resolveTsHook, "--input-type=module", "-e", script],
+    {
+      env: { ...process.env, AUTH_BOX_CONSOLE_TELEMETRY_FILE: file },
+      encoding: "utf-8",
+      timeout: CHILD_TIMEOUT_MS,
+      killSignal: "SIGKILL"
+    }
+  );
+}
+
+function runStoreChild(script: string, file: string) {
+  return runChild(`const { recordPublicEvent } = await import(${JSON.stringify(storeUrl)});\n${script}`, file);
+}
+
+for (const signal of ["SIGTERM", "SIGINT"] as const) {
+  test(`pending events are written on ${signal} and the signal still ends the process`, () => {
+    const file = path.join(dir, `${signal}.ndjson`);
+    const run = runStoreChild(
+      `
+      setInterval(() => {}, 1000);
+      recordPublicEvent({ event: "PUBLIC_PAGE_VIEW", route: "/s1" });
+      recordPublicEvent({ event: "PUBLIC_PAGE_VIEW", route: "/s2" });
+      process.kill(process.pid, ${JSON.stringify(signal)});
+      `,
+      file
+    );
+    assert.equal(run.signal, signal, `expected death by ${signal}: ${run.stderr}`);
+    assert.deepEqual(readLines(file).map((line) => JSON.parse(line).route), ["/s1", "/s2"]);
+  });
+}
+
+test("with an application SIGTERM handler the store flushes and leaves the exit to it", () => {
+  const file = path.join(dir, "app-handler.ndjson");
+  const run = runStoreChild(
+    `
+    const keepAlive = setInterval(() => {}, 1000);
+    recordPublicEvent({ event: "PUBLIC_PAGE_VIEW", route: "/h" });
+    process.on("SIGTERM", () => {
+      clearInterval(keepAlive);
+      process.exitCode = 7;
+    });
+    process.kill(process.pid, "SIGTERM");
+    `,
+    file
+  );
+  assert.equal(run.signal, null, "the store must not re-raise over an application handler");
+  assert.equal(run.status, 7, run.stderr);
+  assert.deepEqual(readLines(file).map((line) => JSON.parse(line).route), ["/h"]);
+});
+
+test("an application once-handler registered before the store's hooks keeps control of the exit", () => {
+  // The store installs its hooks on the first event, so a handler the
+  // application registers at startup is already there; Node removes a once
+  // wrapper before calling it, which must not make the store think it is alone.
+  const file = path.join(dir, "app-once-handler.ndjson");
+  const run = runStoreChild(
+    `
+    const keepAlive = setInterval(() => {}, 1000);
+    process.once("SIGTERM", () => {
+      setTimeout(() => {
+        clearInterval(keepAlive);
+        process.exitCode = 7;
+      }, 50);
+    });
+    recordPublicEvent({ event: "PUBLIC_PAGE_VIEW", route: "/o" });
+    process.kill(process.pid, "SIGTERM");
+    `,
+    file
+  );
+  assert.equal(run.signal, null, "the store must not re-raise over an application handler");
+  assert.equal(run.status, 7, run.stderr);
+  assert.deepEqual(readLines(file).map((line) => JSON.parse(line).route), ["/o"]);
+});
+
+test("two loaded copies of the store flush both buffers and still let SIGTERM end the process", () => {
+  // Bundler duplication or dev re-evaluation can load the module twice; the
+  // copies must not count each other as an application handler.
+  const file = path.join(dir, "two-copies.ndjson");
+  const run = runChild(
+    `
+    setInterval(() => {}, 1000);
+    const a = await import(${JSON.stringify(`${storeUrl}?copy=a`)});
+    const b = await import(${JSON.stringify(`${storeUrl}?copy=b`)});
+    a.recordPublicEvent({ event: "PUBLIC_PAGE_VIEW", route: "/a" });
+    b.recordPublicEvent({ event: "PUBLIC_PAGE_VIEW", route: "/b" });
+    process.kill(process.pid, "SIGTERM");
+    `,
+    file
+  );
+  assert.equal(run.signal, "SIGTERM", `expected death by SIGTERM: ${run.stderr}`);
+  assert.deepEqual(readLines(file).map((line) => JSON.parse(line).route).sort(), ["/a", "/b"]);
+});
+
+test("a library that re-raises only when it is the sole listener still ends the process", () => {
+  // signal-exit (used through onExit by execa, write-file-atomic, rollup, ...)
+  // re-raises only when every listener for the signal is its own
+  // (listeners.length === its count). The store must not count as a listener
+  // to it, or each waits for the other and the signal is swallowed.
+  const file = path.join(dir, "polite-library.ndjson");
+  const run = runStoreChild(
+    `
+    setInterval(() => {}, 1000);
+    const polite = () => {
+      if (process.listeners("SIGTERM").length === 1) {
+        process.removeListener("SIGTERM", polite);
+        process.kill(process.pid, "SIGTERM");
+      }
+    };
+    process.on("SIGTERM", polite);
+    recordPublicEvent({ event: "PUBLIC_PAGE_VIEW", route: "/p" });
+    process.kill(process.pid, "SIGTERM");
+    `,
+    file
+  );
+  assert.equal(run.signal, "SIGTERM", `expected death by SIGTERM: ${run.stderr}`);
+  assert.deepEqual(readLines(file).map((line) => JSON.parse(line).route), ["/p"]);
+});
+
+test("an application once-handler prepended after the store's hooks keeps control of the exit", () => {
+  // The store installs its hooks on the first event, at request time; a
+  // handler the application prepends later runs first, and Node has removed
+  // its once wrapper by the time the store's listener runs.
+  const file = path.join(dir, "app-prepended-once.ndjson");
+  const run = runStoreChild(
+    `
+    const keepAlive = setInterval(() => {}, 1000);
+    recordPublicEvent({ event: "PUBLIC_PAGE_VIEW", route: "/q" });
+    process.prependOnceListener("SIGTERM", () => {
+      setTimeout(() => {
+        clearInterval(keepAlive);
+        process.exitCode = 7;
+      }, 50);
+    });
+    process.kill(process.pid, "SIGTERM");
+    `,
+    file
+  );
+  assert.equal(run.signal, null, "the store must not re-raise over an application handler");
+  assert.equal(run.status, 7, run.stderr);
+  assert.deepEqual(readLines(file).map((line) => JSON.parse(line).route), ["/q"]);
+});
+
+test("after leaving a signal to an application handler the store still flushes the next one", () => {
+  // The store steps aside for the rest of a dispatch only; once the
+  // application drops its handler, a later SIGTERM must still flush and end
+  // the process.
+  const file = path.join(dir, "second-signal.ndjson");
+  const run = runStoreChild(
+    `
+    setInterval(() => {}, 1000);
+    recordPublicEvent({ event: "PUBLIC_PAGE_VIEW", route: "/1" });
+    const app = () => {
+      process.removeListener("SIGTERM", app);
+      setTimeout(() => {
+        recordPublicEvent({ event: "PUBLIC_PAGE_VIEW", route: "/2" });
+        process.kill(process.pid, "SIGTERM");
+      }, 20);
+    };
+    process.on("SIGTERM", app);
+    process.kill(process.pid, "SIGTERM");
+    `,
+    file
+  );
+  assert.equal(run.signal, "SIGTERM", `expected death by SIGTERM: ${run.stderr}`);
+  assert.deepEqual(readLines(file).map((line) => JSON.parse(line).route), ["/1", "/2"]);
+});
+
+test("a drained event loop writes pending events before any 'exit' listener runs", () => {
+  // The beforeExit flush puts the queue on disk while the loop can still run,
+  // so an application 'exit' hook registered at startup (before the store's
+  // own) already sees every event.
+  const file = path.join(dir, "before-exit.ndjson");
+  const run = runChild(
+    `
+    const fs = await import("node:fs");
+    process.on("exit", () => {
+      const text = fs.existsSync(${JSON.stringify(file)}) ? fs.readFileSync(${JSON.stringify(file)}, "utf-8") : "";
+      console.log(text.split("\\n").filter(Boolean).length);
+    });
+    const { recordPublicEvent } = await import(${JSON.stringify(storeUrl)});
+    recordPublicEvent({ event: "PUBLIC_PAGE_VIEW", route: "/e" });
+    `,
+    file
+  );
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout.trim(), "1", "the 'exit' listener saw the flushed line");
+  assert.deepEqual(readLines(file).map((line) => JSON.parse(line).route), ["/e"]);
+});
+
+test("pending events are written when the event loop drains without process.exit", () => {
+  const file = path.join(dir, "drain.ndjson");
+  const run = runStoreChild(`recordPublicEvent({ event: "PUBLIC_PAGE_VIEW", route: "/d" });`, file);
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(readLines(file).map((line) => JSON.parse(line).route), ["/d"]);
+});
+
+test("a flush that would cross the size limit rotates first, so the log never exceeds it", () => {
+  const file = path.join(dir, "rotate.ndjson");
+  // Leave room for about one event, then queue a batch of five.
+  const seed = `${"x".repeat(ROTATE_BYTES - 300)}\n`;
+  fs.writeFileSync(file, seed);
+  const run = runStoreChild(
+    `
+    for (let i = 0; i < 5; i++) recordPublicEvent({ event: "PUBLIC_PAGE_VIEW", route: "/r" + i });
+    process.exit(0);
+    `,
+    file
+  );
+  assert.equal(run.status, 0, run.stderr);
+  assert.ok(fs.statSync(file).size <= ROTATE_BYTES, `log is ${fs.statSync(file).size} bytes`);
+  assert.ok(fs.statSync(`${file}.1`).size <= ROTATE_BYTES, "rotated log within the limit too");
+  const rotated = readLines(`${file}.1`);
+  assert.equal(rotated[0], seed.trim(), "old content moved to .1");
+  const routes = [...rotated.slice(1), ...readLines(file)].map((line) => JSON.parse(line).route);
+  assert.deepEqual(routes, ["/r0", "/r1", "/r2", "/r3", "/r4"], "no event lost or reordered");
+});
+
+// Lines of about 21 KB each, as a request body of invalid UTF-8 bytes decodes
+// to (every byte becomes a 3-byte U+FFFD): 1000 of them are one flush of about
+// 21 MB, which crosses the size limit twice.
+const BIG_LINE_PAD = "p".repeat(21_000);
+const routesOf = (lines: string[]) => lines.map((line) => (line.startsWith("{") ? JSON.parse(line).route : "seed"));
+const burstRoutes = Array.from({ length: MAX_PENDING_LINES }, (_, i) => `/b${i}`);
+
+test("a flush larger than the size limit rotates once, so it never evicts the log it just rotated", () => {
+  const file = path.join(dir, "big-burst.ndjson");
+  fs.writeFileSync(file, `${"x".repeat(ROTATE_BYTES / 2)}\n`);
+  const run = runStoreChild(
+    `
+    const fs = await import("node:fs");
+    const file = ${JSON.stringify(file)};
+    const read = (f) => (fs.existsSync(f) ? fs.readFileSync(f, "utf-8").split("\\n").filter(Boolean) : []);
+    const routes = (lines) => lines.map((line) => (line.startsWith("{") ? JSON.parse(line).route : "seed"));
+    const snapshot = () => ({
+      rotated: routes(read(file + ".1")),
+      current: routes(read(file)),
+      sizes: [fs.statSync(file + ".1").size, fs.statSync(file).size]
+    });
+    const keepAlive = setInterval(() => {}, 1000);
+    for (let i = 0; i < ${MAX_PENDING_LINES}; i++) {
+      recordPublicEvent({ event: "PUBLIC_PAGE_VIEW", route: "/b" + i, metadata: { pad: ${JSON.stringify(BIG_LINE_PAD)} } });
+    }
+    const afterBurst = snapshot();
+    setTimeout(() => {
+      clearInterval(keepAlive);
+      console.log(JSON.stringify({ afterBurst, afterTimer: snapshot() }));
+    }, ${FLUSH_DELAY_MS * 2});
+    `,
+    file
+  );
+  assert.equal(run.status, 0, run.stderr);
+  const { afterBurst, afterTimer } = JSON.parse(run.stdout.trim());
+
+  // The burst's own flush rotated once: the earlier log is still in .1, and
+  // every event it wrote is still on disk, in order, from the first one on.
+  assert.ok(afterBurst.sizes.every((size: number) => size <= ROTATE_BYTES), `sizes ${afterBurst.sizes}`);
+  assert.equal(afterBurst.rotated[0], "seed", "the earlier log survives the burst's flush");
+  const written = [...afterBurst.rotated.slice(1), ...afterBurst.current];
+  assert.ok(written.length > 0 && written.length < MAX_PENDING_LINES, `wrote ${written.length}`);
+  assert.deepEqual(written, burstRoutes.slice(0, written.length), "nothing written was rotated away");
+
+  // The rest stayed queued and the next timed flush wrote it, rotating once more.
+  assert.ok(afterTimer.sizes.every((size: number) => size <= ROTATE_BYTES), `sizes ${afterTimer.sizes}`);
+  const kept = [...afterTimer.rotated, ...afterTimer.current];
+  assert.deepEqual(kept, burstRoutes.slice(MAX_PENDING_LINES - kept.length), "the newest events, in order");
+  assert.ok(kept.length > written.length, "the queued remainder reached the disk");
+});
+
+test("at exit a queue larger than the size limit is written in full within the limit", () => {
+  const file = path.join(dir, "big-exit.ndjson");
+  fs.writeFileSync(file, `${"x".repeat(ROTATE_BYTES / 2)}\n`);
+  // One event short of the cap, so nothing is written before exit and the
+  // final flush alone has to rotate more than once.
+  const count = MAX_PENDING_LINES - 1;
+  const run = runStoreChild(
+    `
+    for (let i = 0; i < ${count}; i++) {
+      recordPublicEvent({ event: "PUBLIC_PAGE_VIEW", route: "/b" + i, metadata: { pad: ${JSON.stringify(BIG_LINE_PAD)} } });
+    }
+    process.exit(0);
+    `,
+    file
+  );
+  assert.equal(run.status, 0, run.stderr);
+  assert.ok(fs.statSync(file).size <= ROTATE_BYTES, `log is ${fs.statSync(file).size} bytes`);
+  assert.ok(fs.statSync(`${file}.1`).size <= ROTATE_BYTES, "rotated log within the limit too");
+  const kept = routesOf([...readLines(`${file}.1`), ...readLines(file)]);
+  assert.ok(kept.length > 0);
+  assert.deepEqual(kept, burstRoutes.slice(count - kept.length, count), "the newest events, ending with the last");
+});
+
 test.after(() => fs.rmSync(dir, { recursive: true, force: true }));
