@@ -33,6 +33,12 @@
       "dependsOn": [
         "^build"
       ]
+    },
+    "@authbox/web#typecheck": {
+      "dependsOn": [
+        "^build",
+        "build"
+      ]
     }
   }
 }
