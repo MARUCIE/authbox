@@ -240,7 +240,8 @@ dependency upgrades.
 
 - [x] Q1 D2 rate limit across a window rollover: a step-up approval charged in a window that has since ended is
       judged as a new request in the current window (refused when that window is full, otherwise charged once).
-      `AccessDecision` gains the optional `chargedWindows`; one clock reading per commit.
+      `AccessDecision.chargedWindows` replaces `deferredPolicyIds` (both added on this branch, neither on `main`; draft
+      PR #6 still carries `deferredPolicyIds` and the old D2 behavior). One clock reading per commit.
 - [x] Q2 D4 console telemetry: the queue is flushed on SIGTERM, SIGINT and `beforeExit` as well as `exit`; the log
       rotates before a line would take it past `MAX_LOG_BYTES`. SIGKILL, crashes and power loss still lose queued
       events.
@@ -259,4 +260,6 @@ dependency upgrades.
 
 - D5 legacy iOS records without `updatedAt`, D6 shared macOS failed-auth audit cap: Swift, no toolchain here.
 - Everything under "Round 3 open items for the owner" and DP-01..DP-04.
+- The console store tests (`apps/console`, `node --test`) run in no CI job; only locally.
+- Under sustained overload the rotated `<file>.1` can be replaced within one flush interval (bounded; low).
 
