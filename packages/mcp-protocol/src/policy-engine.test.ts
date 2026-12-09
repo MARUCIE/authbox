@@ -48,6 +48,37 @@ describe('PolicyEngine', () => {
     expect(decision.allowed).toBe(false);
     expect(decision.reason).toContain('Missing item type');
   });
+
+  it('gives each item_scope check its own reason, in order', () => {
+    const engine = new PolicyEngine();
+    const scope = policy({
+      id: 'scope',
+      policyType: 'item_scope',
+      rules: { allowedItemTypes: ['login'], allowedItemIds: ['GitHub'], allowedFolderIds: ['f1'], deniedItemIds: ['Bad'] },
+    });
+    const reason = (request: Partial<{ itemType: string; itemId: string; folderId: string }>) =>
+      engine.evaluate([scope], { agentId: 'agent-1', action: 'read', ...request }).reason;
+
+    expect(reason({ itemType: 'card', itemId: 'Bad' })).toBe('Item explicitly denied');
+    expect(reason({ itemType: '', itemId: 'GitHub', folderId: 'f1' })).toBe('Missing item type for scoped policy');
+    expect(reason({ itemType: 'card', itemId: 'GitHub', folderId: 'f1' })).toBe("Item type 'card' not in allowed types");
+    expect(reason({ itemType: 'login', folderId: 'f1' })).toBe('Missing item ID for scoped policy');
+    expect(reason({ itemType: 'login', itemId: 'Other', folderId: 'f1' })).toBe('Item ID not in allowed list');
+    expect(reason({ itemType: 'login', itemId: 'GitHub' })).toBe('Missing folder ID for scoped policy');
+    expect(reason({ itemType: 'login', itemId: 'GitHub', folderId: 'f2' })).toBe('Folder not in allowed list');
+    expect(reason({ itemType: 'login', itemId: 'GitHub', folderId: 'f1' })).toBe('All policies passed');
+  });
+
+  it('denies with the same reason when no policy is defined or every one is disabled', () => {
+    const engine = new PolicyEngine();
+    const request = { agentId: 'agent-1', action: 'read' as const };
+    const off = policy({ enabled: false });
+    expect(engine.evaluate([], request)).toEqual({ allowed: false, reason: 'No policies defined', appliedPolicies: [] });
+    expect(engine.evaluate([off], request)).toEqual({ allowed: false, reason: 'All policies disabled', appliedPolicies: [] });
+    const pending = { allowed: false, reason: 'Step-up approval required', appliedPolicies: [] };
+    expect(engine.commitStepUp([], request, pending)).toEqual({ allowed: false, reason: 'No policies defined', appliedPolicies: [] });
+    expect(engine.commitStepUp([off], request, pending)).toEqual({ allowed: false, reason: 'All policies disabled', appliedPolicies: [] });
+  });
 });
 
 describe('PolicyEngine rate_limit', () => {

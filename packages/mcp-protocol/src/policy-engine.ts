@@ -65,7 +65,7 @@ function approvalTimeoutMs(seconds: unknown): number {
 export interface PendingApproval {
   id: string;
   agentId: string;
-  action: string;
+  action: AccessRequest['action'];
   itemType?: string;
   itemId?: string;
   reason: string;
@@ -78,8 +78,23 @@ function byPriority(policies: AgentPolicy[]): AgentPolicy[] {
   return policies.filter((p) => p.enabled).sort((a, b) => b.priority - a.priority);
 }
 
+/** The denial for a request with no enabled policy, or undefined when one is enabled. */
+function noActivePolicies(policies: AgentPolicy[], enabled: AgentPolicy[]): AccessDecision | undefined {
+  if (enabled.length > 0) return undefined;
+  return {
+    allowed: false,
+    reason: policies.length === 0 ? 'No policies defined' : 'All policies disabled',
+    appliedPolicies: [],
+  };
+}
+
+/** Rate-limit counters are kept per policy and agent: each rate_limit policy keeps its own window. */
+function counterKey(policyId: string, agentId: string): string {
+  return `${policyId}\u0000${agentId}`;
+}
+
 export class PolicyEngine {
-  /** Keyed by `${policyId}\u0000${agentId}`: each rate_limit policy keeps its own window. */
+  /** Keyed by counterKey(policyId, agentId). */
   private rateLimitCounters = new Map<string, RateLimitCounter>();
   private nextWindowId = 1;
   private pendingApprovals = new Map<string, PendingApproval>();
@@ -88,15 +103,9 @@ export class PolicyEngine {
   onApprovalNeeded?: (approval: PendingApproval) => void;
 
   evaluate(policies: AgentPolicy[], request: AccessRequest): AccessDecision {
-    if (policies.length === 0) {
-      return { allowed: false, reason: 'No policies defined', appliedPolicies: [] };
-    }
-
     const enabled = byPriority(policies);
-
-    if (enabled.length === 0) {
-      return { allowed: false, reason: 'All policies disabled', appliedPolicies: [] };
-    }
+    const none = noActivePolicies(policies, enabled);
+    if (none) return none;
 
     const applied: string[] = [];
     const chargedWindows: Record<string, number> = {};
@@ -162,13 +171,8 @@ export class PolicyEngine {
     pending: AccessDecision,
   ): AccessDecision {
     const enabled = byPriority(policies);
-    if (enabled.length === 0) {
-      return {
-        allowed: false,
-        reason: policies.length === 0 ? 'No policies defined' : 'All policies disabled',
-        appliedPolicies: [],
-      };
-    }
+    const none = noActivePolicies(policies, enabled);
+    if (none) return none;
 
     const applied: string[] = [];
     const toCharge: AgentPolicy[] = [];
@@ -240,40 +244,34 @@ export class PolicyEngine {
     }
   }
 
-  private checkItemScope(
-    rules: PolicyRules,
-    request: AccessRequest,
-  ): { allowed: boolean; reason: string } {
+  private checkItemScope(rules: PolicyRules, request: AccessRequest): PolicyResult {
     if (rules.deniedItemIds?.includes(request.itemId ?? '')) {
       return { allowed: false, reason: 'Item explicitly denied' };
     }
 
-    if (rules.allowedItemTypes && !request.itemType) {
-      return { allowed: false, reason: 'Missing item type for scoped policy' };
-    }
-
-    if (rules.allowedItemTypes && request.itemType) {
-      const allowed = rules.allowedItemTypes as string[];
-      if (!allowed.includes(request.itemType)) {
+    if (rules.allowedItemTypes) {
+      if (!request.itemType) {
+        return { allowed: false, reason: 'Missing item type for scoped policy' };
+      }
+      // request.itemType is caller input, so it may name a type outside ItemType.
+      if (!(rules.allowedItemTypes as string[]).includes(request.itemType)) {
         return { allowed: false, reason: `Item type '${request.itemType}' not in allowed types` };
       }
     }
 
-    if (rules.allowedItemIds && !request.itemId) {
-      return { allowed: false, reason: 'Missing item ID for scoped policy' };
-    }
-
-    if (rules.allowedItemIds && request.itemId) {
+    if (rules.allowedItemIds) {
+      if (!request.itemId) {
+        return { allowed: false, reason: 'Missing item ID for scoped policy' };
+      }
       if (!rules.allowedItemIds.includes(request.itemId)) {
         return { allowed: false, reason: 'Item ID not in allowed list' };
       }
     }
 
-    if (rules.allowedFolderIds && !request.folderId) {
-      return { allowed: false, reason: 'Missing folder ID for scoped policy' };
-    }
-
-    if (rules.allowedFolderIds && request.folderId) {
+    if (rules.allowedFolderIds) {
+      if (!request.folderId) {
+        return { allowed: false, reason: 'Missing folder ID for scoped policy' };
+      }
       if (!rules.allowedFolderIds.includes(request.folderId)) {
         return { allowed: false, reason: 'Folder not in allowed list' };
       }
@@ -282,10 +280,7 @@ export class PolicyEngine {
     return { allowed: true, reason: 'Item scope check passed' };
   }
 
-  private checkActionPermission(
-    rules: PolicyRules,
-    request: AccessRequest,
-  ): { allowed: boolean; reason: string } {
+  private checkActionPermission(rules: PolicyRules, request: AccessRequest): PolicyResult {
     if (!rules.allowedActions || rules.allowedActions.length === 0) {
       return { allowed: true, reason: 'No action restrictions' };
     }
@@ -321,7 +316,7 @@ export class PolicyEngine {
     if (!counter) {
       if (mode !== 'charge') return { allowed: true, reason: 'Rate limit check passed' };
       const windowId = this.nextWindowId++;
-      this.rateLimitCounters.set(`${policyId}\u0000${agentId}`, {
+      this.rateLimitCounters.set(counterKey(policyId, agentId), {
         count: 1,
         windowStart: now,
         windowMs: rules.windowSeconds * 1000,
@@ -352,14 +347,14 @@ export class PolicyEngine {
     now: number,
   ): RateLimitCounter | undefined {
     if (!rules.windowSeconds) return undefined;
-    const counter = this.rateLimitCounters.get(`${policyId}\u0000${agentId}`);
+    const counter = this.rateLimitCounters.get(counterKey(policyId, agentId));
     if (!counter) return undefined;
     const windowMs = rules.windowSeconds * 1000;
     if (now - counter.windowStart >= counter.windowMs || counter.windowMs !== windowMs) return undefined;
     return counter;
   }
 
-  private checkTimeWindow(rules: PolicyRules): { allowed: boolean; reason: string } {
+  private checkTimeWindow(rules: PolicyRules): PolicyResult {
     if (!rules.allowedHours) {
       return { allowed: true, reason: 'No time window restriction' };
     }
