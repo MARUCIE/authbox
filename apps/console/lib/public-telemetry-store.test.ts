@@ -128,6 +128,61 @@ test("a log line with non-string labels is loaded without breaking the filters",
   assert.deepEqual(JSON.parse(run.stdout.trim()), [1, 1]);
 });
 
+test("analytics rank routes, sources and tenants of the loaded events, and the funnel counts every event", () => {
+  const rankedFile = path.join(dir, "ranked.ndjson");
+  const ts = new Date().toISOString();
+  const line = (event: string, route: string, source: string, tenant_id: string) =>
+    JSON.stringify({ event, route, source, persona: "p", tenant_id, ts });
+  fs.writeFileSync(
+    rankedFile,
+    [
+      line("PUBLIC_PAGE_VIEW", "/a", "docs", "t1"),
+      line("PUBLIC_PAGE_VIEW", "/a", "docs", "t1"),
+      line("PUBLIC_CTA_CLICK", "/b", "ads", "t2"),
+      line("ONBOARDING_ENTRY_VIEW", "/a", "docs", "t1"),
+      line("PLATFORM_CREATE_SUCCESS", "/c", "docs", "t2")
+    ].join("\n") + "\n"
+  );
+  const script = `
+    const { getPublicTelemetryAnalytics, getDualFunnelMetrics } = await import(${JSON.stringify(storeUrl)});
+    const all = getPublicTelemetryAnalytics();
+    const t2 = getPublicTelemetryAnalytics({ tenantId: "t2" });
+    console.log(JSON.stringify({
+      routes: all.topRoutes, sources: all.topSources, tenants: all.topTenants,
+      t2Routes: t2.topRoutes, funnel: getDualFunnelMetrics()
+    }));
+  `;
+  const run = spawnSync(
+    process.execPath,
+    ["--experimental-strip-types", "--no-warnings", "--import", resolveTsHook, "--input-type=module", "-e", script],
+    { env: { ...process.env, AUTH_BOX_CONSOLE_TELEMETRY_FILE: rankedFile }, encoding: "utf-8" }
+  );
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(JSON.parse(run.stdout.trim()), {
+    routes: [
+      { route: "/a", count: 3 },
+      { route: "/b", count: 1 },
+      { route: "/c", count: 1 }
+    ],
+    sources: [
+      { source: "docs", count: 4 },
+      { source: "ads", count: 1 }
+    ],
+    tenants: [
+      { tenant_id: "t1", count: 3 },
+      { tenant_id: "t2", count: 2 }
+    ],
+    t2Routes: [
+      { route: "/b", count: 1 },
+      { route: "/c", count: 1 }
+    ],
+    funnel: {
+      seo_funnel: { page_views: 2, cta_clicks: 1, cta_ctr_percent: 50 },
+      product_funnel: { onboarding_entries: 1, platform_create_success: 1, completion_rate_percent: 100 }
+    }
+  });
+});
+
 test("events still pending are written when the process exits", () => {
   const exitFile = path.join(dir, "exit.ndjson");
   const script = `

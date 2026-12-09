@@ -47,10 +47,6 @@ export type FunnelAlert = {
 };
 
 const MAX_RECENT_EVENTS = 500;
-// Counter maps are keyed by client-supplied strings; past this many distinct
-// keys new ones are counted together under OTHER_KEY.
-const MAX_COUNTER_KEYS = 1000;
-const OTHER_KEY = "(other)";
 // The event log is kept at or below this size: a write that would cross it
 // first rotates the log to <file>.1 (see appendWithRotation).
 const MAX_LOG_BYTES = 10 * 1024 * 1024;
@@ -74,10 +70,9 @@ function createEmptyCounters(): TelemetryCounters {
 }
 
 const counters: TelemetryCounters = createEmptyCounters();
-
-const routeCounters: TelemetryMapCounter = Object.create(null);
-const sourceCounters: TelemetryMapCounter = Object.create(null);
-const tenantCounters: TelemetryMapCounter = Object.create(null);
+// Only the newest MAX_RECENT_EVENTS events are kept; per-route, per-source and
+// per-tenant counts are aggregated from them per query, so those client-keyed
+// counter maps stay bounded by that same limit.
 const events: PublicTelemetryEvent[] = [];
 let loadedFromDisk = false;
 
@@ -111,8 +106,7 @@ function toPercent(numerator: number, denominator: number): number {
 }
 
 function incrementMapValue(map: TelemetryMapCounter, key: string) {
-  const slot = key in map || Object.keys(map).length < MAX_COUNTER_KEYS ? key : OTHER_KEY;
-  map[slot] = (map[slot] || 0) + 1;
+  map[key] = (map[key] || 0) + 1;
 }
 
 function incrementCounters(counterMap: TelemetryCounters, eventName: PublicEventName) {
@@ -121,9 +115,6 @@ function incrementCounters(counterMap: TelemetryCounters, eventName: PublicEvent
 
 function applyEvent(eventRecord: PublicTelemetryEvent) {
   incrementCounters(counters, eventRecord.event);
-  incrementMapValue(routeCounters, eventRecord.route);
-  incrementMapValue(sourceCounters, eventRecord.source);
-  incrementMapValue(tenantCounters, eventRecord.tenant_id);
 
   events.push(eventRecord);
   if (events.length > MAX_RECENT_EVENTS) {
