@@ -29,6 +29,7 @@ public enum VaultBlobCodec {
     public enum CodecError: Error, Equatable {
         case missingField(String)
         case malformedBase64(String)
+        case malformedRecordName(String)
     }
 
     /// A decoded blob: the item's plaintext payload JSON plus its sync metadata.
@@ -41,16 +42,21 @@ public enum VaultBlobCodec {
     /// Encrypt `plaintextJSON` and pack it into a `CKRecord` whose `recordName`
     /// is the item id (so the record is stable across edits — an update
     /// overwrites the same record).
+    ///
+    /// `baseRecord` is the server's copy from a `.serverRecordChanged` conflict:
+    /// re-pushing must build on it so its change tag is carried, because a fresh
+    /// `CKRecord` has no change tag and would conflict on every retry.
     public static func makeRecord(
         id: UUID,
         plaintextJSON: String,
         vaultKey: Data,
         updatedAt: Date,
-        zoneID: CKRecordZone.ID
+        zoneID: CKRecordZone.ID,
+        baseRecord: CKRecord? = nil
     ) throws -> CKRecord {
         let payload = try VaultCrypto.encryptVaultItem(vaultKey: vaultKey, plaintext: plaintextJSON)
         let recordID = CKRecord.ID(recordName: id.uuidString, zoneID: zoneID)
-        let record = CKRecord(recordType: recordType, recordID: recordID)
+        let record = baseRecord ?? CKRecord(recordType: recordType, recordID: recordID)
         record[Field.ciphertext] = payload.ciphertext.base64EncodedString() as CKRecordValue
         record[Field.nonce] = payload.nonce.base64EncodedString() as CKRecordValue
         record[Field.tag] = payload.tag.base64EncodedString() as CKRecordValue
@@ -60,7 +66,8 @@ public enum VaultBlobCodec {
 
     /// Decrypt a fetched record back to its plaintext payload, restoring the id
     /// from the `recordName` (the on-device codec alone can't — it would mint a
-    /// fresh UUID and orphan the record on the next push).
+    /// fresh UUID and orphan the record on the next push). Throws
+    /// `CodecError.malformedRecordName` when the `recordName` is not a UUID.
     public static func decode(_ record: CKRecord, vaultKey: Data) throws -> DecodedBlob {
         let ciphertext = try base64Field(record, Field.ciphertext)
         let nonce = try base64Field(record, Field.nonce)
@@ -69,8 +76,31 @@ public enum VaultBlobCodec {
         let payload = EncryptedPayload(ciphertext: ciphertext, nonce: nonce, tag: tag)
         let json = try VaultCrypto.decryptVaultItem(vaultKey: vaultKey, payload: payload)
 
-        let id = UUID(uuidString: record.recordID.recordName) ?? UUID()
+        // A non-UUID record name is rejected: minting a fresh UUID here would
+        // decode one malformed record to a NEW id on every fetch and insert an
+        // endless stream of duplicate items.
+        guard let id = UUID(uuidString: record.recordID.recordName) else {
+            throw CodecError.malformedRecordName(record.recordID.recordName)
+        }
         return DecodedBlob(id: id, plaintextJSON: json, updatedAt: record[Field.updatedAt] as? Date)
+    }
+
+    /// After CloudKit rejects a push with `.serverRecordChanged` (and the backend
+    /// has applied `serverRecord` through its last-write-wins upsert), whether the
+    /// local edit made at `localUpdatedAt` still wins and must be pushed again on
+    /// top of `serverRecord`. The decision is `VaultSyncReconciler`'s last-write-wins
+    /// rule, not a copy of it: the local edit wins only when it is strictly newer, or
+    /// when the server record carries no `updatedAt`; an exact tie keeps the server
+    /// copy the backend just adopted. A non-UUID `recordName` never wins (the codec
+    /// rejects such records).
+    public static func localEditWinsConflict(localUpdatedAt: Date, serverRecord: CKRecord) -> Bool {
+        guard let id = UUID(uuidString: serverRecord.recordID.recordName) else { return false }
+        let serverState = (serverRecord[Field.updatedAt] as? Date).map { SyncState.live(updatedAt: $0) }
+        let decisions = VaultSyncReconciler.reconcile(
+            local: [id: .live(updatedAt: localUpdatedAt)],
+            remote: serverState.map { [id: $0] } ?? [:]
+        )
+        return decisions.first?.action == .push
     }
 
     private static func base64Field(_ record: CKRecord, _ key: String) throws -> Data {

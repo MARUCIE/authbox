@@ -137,24 +137,30 @@ struct ProtobufReader {
     }
 
     mutating func nextField() -> Field? {
-        guard let key = readVarint() else { return nil }
-        let number = Int(key >> 3)
-        let wireType = Int(key & 0x07)
-        switch wireType {
-        case 0:                                   // varint
-            guard let v = readVarint() else { return nil }
-            return Field(number: number, value: .varint(v))
-        case 2:                                   // length-delimited
-            guard let len = readVarint(), let bytes = read(Int(len)) else { return nil }
-            return Field(number: number, value: .lengthDelimited(bytes))
-        case 5:                                   // 32-bit fixed — skip
-            guard read(4) != nil else { return nil }
-            return nextField()
-        case 1:                                   // 64-bit fixed — skip
-            guard read(8) != nil else { return nil }
-            return nextField()
-        default:                                  // group / unknown — stop
-            return nil
+        // Skipped fields loop instead of recursing: Swift does not guarantee
+        // tail calls, so a pasted payload of many fixed32/fixed64 fields would
+        // otherwise grow the stack once per field until it overflows.
+        while true {
+            guard let key = readVarint() else { return nil }
+            let number = Int(key >> 3)
+            let wireType = Int(key & 0x07)
+            switch wireType {
+            case 0:                               // varint
+                guard let v = readVarint() else { return nil }
+                return Field(number: number, value: .varint(v))
+            case 2:                               // length-delimited
+                // Int(exactly:): a crafted varint above Int.max must not trap.
+                guard let len = readVarint(),
+                      let n = Int(exactly: len),
+                      let bytes = read(n) else { return nil }
+                return Field(number: number, value: .lengthDelimited(bytes))
+            case 5:                               // 32-bit fixed — skip
+                guard read(4) != nil else { return nil }
+            case 1:                               // 64-bit fixed — skip
+                guard read(8) != nil else { return nil }
+            default:                              // group / unknown — stop
+                return nil
+            }
         }
     }
 
@@ -173,7 +179,9 @@ struct ProtobufReader {
     }
 
     private mutating func read(_ n: Int) -> Data? {
-        guard n >= 0, index + n <= data.count else { return nil }
+        // Compare by subtraction: `index + n` could overflow Int for a hostile
+        // length before the bound check rejects it.
+        guard n >= 0, n <= data.count - index else { return nil }
         let sub = data.subdata(in: index..<(index + n))
         index += n
         return sub

@@ -118,6 +118,7 @@ func main() {
 	// Repositories
 	userRepo := pg.NewUserRepository(pool)
 	sessionRepo := pg.NewSessionRepository(pool)
+	stopReaper := startSessionReaper(ctx, sessionReapInterval, sessionRepo.DeleteExpired)
 	vaultRepo := pg.NewVaultRepository(pool)
 	agentRepo := pg.NewAgentRepository(pool)
 	connRepo := pg.NewConnectionRepository(pool)
@@ -304,4 +305,8 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		slog.Error("shutdown error", "error", err)
 	}
+
+	// Let any in-flight DELETE return its connection before the deferred
+	// pool.Close.
+	stopReaper()
 }

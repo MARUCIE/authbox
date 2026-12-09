@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { isPublicEventName, type PublicEventName } from "./public-telemetry-events";
+import { MAX_LABEL_LENGTH, MAX_ROUTE_LENGTH, clip } from "./public-telemetry-input";
 
 export type PublicTelemetryEvent = {
   id: string;
@@ -46,11 +47,8 @@ export type FunnelAlert = {
 };
 
 const MAX_RECENT_EVENTS = 500;
-// Counter maps are keyed by client-supplied strings; past this many distinct
-// keys new ones are counted together under OTHER_KEY.
-const MAX_COUNTER_KEYS = 1000;
-const OTHER_KEY = "(other)";
-// The event log is rotated to <file>.1 once it reaches this size.
+// The event log is kept at or below this size: a write that would cross it
+// first rotates the log to <file>.1 (see appendWithRotation).
 const MAX_LOG_BYTES = 10 * 1024 * 1024;
 const telemetryFilePath =
   process.env.AUTH_BOX_CONSOLE_TELEMETRY_FILE ||
@@ -72,12 +70,23 @@ function createEmptyCounters(): TelemetryCounters {
 }
 
 const counters: TelemetryCounters = createEmptyCounters();
-
-const routeCounters: TelemetryMapCounter = Object.create(null);
-const sourceCounters: TelemetryMapCounter = Object.create(null);
-const tenantCounters: TelemetryMapCounter = Object.create(null);
+// Only the newest MAX_RECENT_EVENTS events are kept; per-route, per-source and
+// per-tenant counts are aggregated from them per query, so those client-keyed
+// counter maps stay bounded by that same limit.
 const events: PublicTelemetryEvent[] = [];
 let loadedFromDisk = false;
+
+// Every label becomes a counter key, a kept event and a log line, and callers
+// pass client-controlled values (a JSON body, a page's query string, where a
+// repeated key is an array), so the store types and caps them for all callers.
+function normalizeLabels(input: { route?: unknown; source?: unknown; persona?: unknown; tenantId?: unknown }) {
+  return {
+    route: normalizeRoute(clip(input.route, MAX_ROUTE_LENGTH)),
+    source: clip(input.source, MAX_LABEL_LENGTH) ?? "unknown",
+    persona: clip(input.persona, MAX_LABEL_LENGTH) ?? "unknown",
+    tenant_id: clip(input.tenantId, MAX_LABEL_LENGTH) ?? DEFAULT_TENANT_ID
+  };
+}
 
 function normalizeRoute(route?: string): string {
   if (!route) {
@@ -97,8 +106,7 @@ function toPercent(numerator: number, denominator: number): number {
 }
 
 function incrementMapValue(map: TelemetryMapCounter, key: string) {
-  const slot = key in map || Object.keys(map).length < MAX_COUNTER_KEYS ? key : OTHER_KEY;
-  map[slot] = (map[slot] || 0) + 1;
+  map[key] = (map[key] || 0) + 1;
 }
 
 function incrementCounters(counterMap: TelemetryCounters, eventName: PublicEventName) {
@@ -107,9 +115,6 @@ function incrementCounters(counterMap: TelemetryCounters, eventName: PublicEvent
 
 function applyEvent(eventRecord: PublicTelemetryEvent) {
   incrementCounters(counters, eventRecord.event);
-  incrementMapValue(routeCounters, eventRecord.route);
-  incrementMapValue(sourceCounters, eventRecord.source);
-  incrementMapValue(tenantCounters, eventRecord.tenant_id);
 
   events.push(eventRecord);
   if (events.length > MAX_RECENT_EVENTS) {
@@ -141,10 +146,10 @@ function ensureLoadedFromDisk() {
           !parsed ||
           !parsed.event ||
           !isPublicEventName(parsed.event) ||
-          !parsed.route ||
-          !parsed.source ||
-          !parsed.persona ||
-          !parsed.ts
+          typeof parsed.route !== "string" ||
+          typeof parsed.source !== "string" ||
+          typeof parsed.persona !== "string" ||
+          typeof parsed.ts !== "string"
         ) {
           continue;
         }
@@ -152,10 +157,7 @@ function ensureLoadedFromDisk() {
         applyEvent({
           id: parsed.id || crypto.randomUUID(),
           event: parsed.event,
-          route: parsed.route,
-          source: parsed.source,
-          persona: parsed.persona,
-          tenant_id: parsed.tenant_id || DEFAULT_TENANT_ID,
+          ...normalizeLabels({ ...parsed, tenantId: parsed.tenant_id }),
           ts: parsed.ts,
           metadata: parsed.metadata
         });
@@ -168,24 +170,213 @@ function ensureLoadedFromDisk() {
   }
 }
 
-function persistEvent(eventRecord: PublicTelemetryEvent) {
-  try {
-    fs.mkdirSync(path.dirname(telemetryFilePath), { recursive: true });
-    if (fs.existsSync(telemetryFilePath) && fs.statSync(telemetryFilePath).size >= MAX_LOG_BYTES) {
+// Persistence is batched: a request only queues its line, and the queue is
+// written with one append per flush instead of a blocking mkdir/stat/append
+// per event. The write stays synchronous so it can also run from the process
+// "exit" handler and from signal handlers, where asynchronous I/O never
+// completes.
+//
+// Queued lines survive a normal exit (event loop drained, process.exit) and
+// SIGTERM/SIGINT. They are lost on SIGKILL, on a crash of the runtime itself
+// and on power loss: no handler runs then, and at most FLUSH_DELAY_MS (or
+// MAX_PENDING_LINES lines) of events can be lost. That loss is accepted.
+export const FLUSH_DELAY_MS = 250;
+// A burst that fills the queue is written at once, so memory stays bounded.
+export const MAX_PENDING_LINES = 1000;
+let pendingLines: string[] = [];
+let flushTimer: ReturnType<typeof setTimeout> | null = null;
+let exitHooksInstalled = false;
+
+// Appends lines to the log, rotating it to <file>.1 before any append that
+// would take it past MAX_LOG_BYTES, so a flush never leaves the log above the
+// limit. Only one rotated file is kept, so a flush rotates at most once: a
+// second rotation would overwrite the <file>.1 this flush just made, deleting
+// the earlier log and the head of this very batch in one call. The lines that
+// would need that second rotation are returned unwritten instead.
+//
+// A batch can exceed the limit: a request body that is not valid UTF-8
+// decodes to U+FFFD per byte, three bytes each, so a capped body becomes a line
+// about three times its size, and MAX_PENDING_LINES of them are a flush of
+// about 20 MB. Retention is bounded by design (the log plus <file>.1, about
+// 2 x MAX_LOG_BYTES), so a burst larger than that still evicts older history
+// over the following flushes, keeping the newest events; rotating once per
+// flush keeps each rotated file on disk for at least one flush interval, where
+// a log collector can pick it up, instead of overwriting it at once.
+//
+// Labels are length-capped and metadata is normalized by the route, so a
+// single line is far below the limit; one that were not would be written
+// alone into a fresh log rather than dropped.
+function appendWithRotation(lines: string[]): string[] {
+  fs.mkdirSync(path.dirname(telemetryFilePath), { recursive: true });
+  let fileBytes = fs.existsSync(telemetryFilePath) ? fs.statSync(telemetryFilePath).size : 0;
+  let rotated = false;
+  let chunk = "";
+  let chunkBytes = 0;
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index];
+    const lineBytes = Buffer.byteLength(line, "utf-8");
+    if (fileBytes + chunkBytes > 0 && fileBytes + chunkBytes + lineBytes > MAX_LOG_BYTES) {
+      if (chunk) {
+        fs.appendFileSync(telemetryFilePath, chunk, "utf-8");
+      }
+      if (rotated) {
+        return lines.slice(index);
+      }
       fs.renameSync(telemetryFilePath, `${telemetryFilePath}.1`);
+      rotated = true;
+      fileBytes = 0;
+      chunk = "";
+      chunkBytes = 0;
     }
-    fs.appendFileSync(telemetryFilePath, `${JSON.stringify(eventRecord)}\n`, "utf-8");
-  } catch {
-    // Ignore persistence failures to keep business flow unaffected.
+    chunk += line;
+    chunkBytes += lineBytes;
   }
+  if (chunk) {
+    fs.appendFileSync(telemetryFilePath, chunk, "utf-8");
+  }
+  return [];
+}
+
+function scheduleFlush() {
+  if (!flushTimer) {
+    flushTimer = setTimeout(() => flushPendingLines(), FLUSH_DELAY_MS);
+    flushTimer.unref?.();
+  }
+}
+
+// A regular flush writes what one rotation allows and keeps the rest queued
+// for the next timed flush. The final flush (exit and signal hooks) has no
+// later flush to leave lines to, so it writes the whole queue, rotating as
+// often as needed and keeping the newest lines within the limit.
+function flushPendingLines(final = false) {
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  while (pendingLines.length > 0) {
+    const batch = pendingLines;
+    pendingLines = [];
+    try {
+      pendingLines = appendWithRotation(batch);
+    } catch {
+      // Ignore persistence failures to keep business flow unaffected.
+      return;
+    }
+    if (!final) {
+      break;
+    }
+  }
+  if (pendingLines.length > 0) {
+    scheduleFlush();
+  }
+}
+
+// Exit and signal hooks are process-wide, not per module instance: a bundler
+// or dev re-evaluation can load this module more than once, and each copy has
+// its own queue. One set of hooks, kept on globalThis, flushes every copy's
+// queue, so the copies never count each other as an application handler.
+// (Each re-evaluation adds one flush function to the set; that is a dev-only,
+// one-closure-per-reload cost.)
+type SharedExitHooks = { flushers: Set<() => void> };
+const EXIT_HOOKS_KEY = Symbol.for("authbox.console.publicTelemetry.exitHooks");
+
+function flushAll(hooks: SharedExitHooks) {
+  for (const flush of hooks.flushers) {
+    flush();
+  }
+}
+
+// Adding a listener for a signal replaces Node's default action (terminate).
+// The store must flush on SIGTERM/SIGINT and otherwise leave the process to
+// end exactly as it would without the store, so its listener:
+// - stays first: it is prepended, and whenever another listener is added for
+//   the signal it moves back to the front (in a microtask, before any signal
+//   can be dispatched), so it runs before every application listener, even a
+//   once-handler prepended later, whose wrapper Node removes before calling
+//   it and which the store could otherwise not see;
+// - flushes, then removes itself for the rest of this dispatch, so listeners
+//   that re-raise only when they are the sole listener (signal-exit, used by
+//   execa, write-file-atomic, rollup, ...) do not count it and still end the
+//   process;
+// - re-raises the signal itself only when no other listener is left, so the
+//   default termination happens as without the store; otherwise it re-adds
+//   itself after the dispatch and the remaining listeners keep full control
+//   of the exit. The store never calls process.exit itself.
+function installSignalHook(signal: "SIGTERM" | "SIGINT", flush: () => void) {
+  const moveToFront = () => {
+    const listeners = process.listeners(signal);
+    if (listeners[0] === onSignal || !listeners.includes(onSignal)) {
+      return;
+    }
+    // Add the new first copy before dropping the old one (removeListener
+    // drops the last occurrence), so the signal is never left unwatched.
+    process.prependListener(signal, onSignal);
+    process.removeListener(signal, onSignal);
+  };
+  const onSignal = () => {
+    flush();
+    process.removeListener(signal, onSignal);
+    if (process.listenerCount(signal) === 0) {
+      process.kill(process.pid, signal);
+      return;
+    }
+    process.nextTick(() => {
+      if (!process.listeners(signal).includes(onSignal)) {
+        process.prependListener(signal, onSignal);
+      }
+    });
+  };
+  process.prependListener(signal, onSignal);
+  process.on("newListener", (event: string | symbol, listener: unknown) => {
+    if (event === signal && listener !== onSignal) {
+      queueMicrotask(moveToFront);
+    }
+  });
+}
+
+// "beforeExit" writes the queue while the drained loop can still run, before
+// any "exit" listener (an application's included) looks at the log; "exit"
+// covers process.exit, where "beforeExit" is not emitted.
+function installSharedExitHooks(): SharedExitHooks {
+  const registry = globalThis as typeof globalThis & { [EXIT_HOOKS_KEY]?: SharedExitHooks };
+  const existing = registry[EXIT_HOOKS_KEY];
+  if (existing) {
+    return existing;
+  }
+  const hooks: SharedExitHooks = { flushers: new Set() };
+  registry[EXIT_HOOKS_KEY] = hooks;
+  const flush = () => flushAll(hooks);
+  process.on("beforeExit", flush);
+  process.once("exit", flush);
+  installSignalHook("SIGTERM", flush);
+  installSignalHook("SIGINT", flush);
+  return hooks;
+}
+
+function installExitHooks() {
+  if (exitHooksInstalled) {
+    return;
+  }
+  exitHooksInstalled = true;
+  installSharedExitHooks().flushers.add(() => flushPendingLines(true));
+}
+
+function persistEvent(eventRecord: PublicTelemetryEvent) {
+  pendingLines.push(`${JSON.stringify(eventRecord)}\n`);
+  installExitHooks();
+  if (pendingLines.length >= MAX_PENDING_LINES) {
+    flushPendingLines();
+    return;
+  }
+  scheduleFlush();
 }
 
 export function recordPublicEvent(input: {
   event: PublicEventName;
-  route?: string;
-  source?: string;
-  persona?: string;
-  tenantId?: string;
+  route?: unknown;
+  source?: unknown;
+  persona?: unknown;
+  tenantId?: unknown;
   metadata?: Record<string, string>;
   ts?: string;
 }): PublicTelemetryEvent {
@@ -194,10 +385,7 @@ export function recordPublicEvent(input: {
   const eventRecord: PublicTelemetryEvent = {
     id: crypto.randomUUID(),
     event: input.event,
-    route: normalizeRoute(input.route),
-    source: input.source || "unknown",
-    persona: input.persona || "unknown",
-    tenant_id: input.tenantId || DEFAULT_TENANT_ID,
+    ...normalizeLabels(input),
     ts: input.ts || new Date().toISOString(),
     metadata: input.metadata
   };

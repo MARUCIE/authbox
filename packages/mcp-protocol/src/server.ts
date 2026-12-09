@@ -51,16 +51,17 @@ interface MCPSession {
   ws: WebSocket;
 }
 
+/** A JSON-RPC request as parsed off the wire: `method` is checked before use. */
 interface JsonRpcRequest {
-  jsonrpc: "2.0";
-  id: number | string;
-  method: string;
+  id?: number | string;
+  method?: unknown;
   params?: Record<string, unknown>;
 }
 
 interface JsonRpcResponse {
   jsonrpc: "2.0";
-  id: number | string | null;
+  /** Echoes the request's id; left out when the request had none. */
+  id?: number | string | null;
   result?: unknown;
   error?: { code: number; message: string; data?: unknown };
 }
@@ -70,6 +71,21 @@ const MCP_VERSION = "2024-11-05";
 const MAX_PAYLOAD_BYTES = 1024 * 1024;
 const SERVER_NAME = "authbox-vault";
 const SERVER_VERSION = "2.0.0";
+
+/** The audit action each credential tool records. */
+type CredentialAuditAction = "get_credential" | "proxy_request";
+
+/**
+ * How a step-up wait ended: `done` carries the tool's final answer (already
+ * audited); `continue` carries the settled decision for the caller to act on.
+ */
+type StepUpOutcome =
+  | { kind: "done"; result: ToolCallResult }
+  | { kind: "continue"; decision: AccessDecision };
+
+function toolError(text: string): ToolCallResult {
+  return { content: [{ type: "text", text }], isError: true };
+}
 
 export class AuthBoxMCPServer {
   private wss: WebSocketServer | null = null;
@@ -183,24 +199,21 @@ export class AuthBoxMCPServer {
     try {
       parsed = JSON.parse(raw);
     } catch {
-      this.send(session.ws, {
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32700, message: "Parse error" },
-      });
+      this.sendError(session.ws, null, -32700, "Parse error");
       return;
     }
 
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      this.send(session.ws, {
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32600, message: "Invalid Request" },
-      });
+      this.sendError(session.ws, null, -32600, "Invalid Request");
       return;
     }
 
     const { id, method, params } = parsed as JsonRpcRequest;
+
+    if (typeof method !== "string") {
+      this.sendError(session.ws, id ?? null, -32600, "Invalid Request");
+      return;
+    }
 
     try {
       let result: unknown;
@@ -219,24 +232,18 @@ export class AuthBoxMCPServer {
           result = {};
           break;
         default:
-          this.send(session.ws, {
-            jsonrpc: "2.0",
-            id,
-            error: { code: -32601, message: `Method not found: ${method}` },
-          });
+          this.sendError(session.ws, id, -32601, `Method not found: ${method}`);
           return;
       }
 
       this.send(session.ws, { jsonrpc: "2.0", id, result });
     } catch (err) {
-      this.send(session.ws, {
-        jsonrpc: "2.0",
+      this.sendError(
+        session.ws,
         id,
-        error: {
-          code: -32603,
-          message: err instanceof Error ? err.message : "Internal error",
-        },
-      });
+        -32603,
+        err instanceof Error ? err.message : "Internal error",
+      );
     }
   }
 
@@ -280,10 +287,7 @@ export class AuthBoxMCPServer {
       case "list_available_services":
         return this.toolListServices(session, policies);
       default:
-        return {
-          content: [{ type: "text", text: `Unknown tool: ${toolName}` }],
-          isError: true,
-        };
+        return toolError(`Unknown tool: ${toolName}`);
     }
   }
 
@@ -301,39 +305,20 @@ export class AuthBoxMCPServer {
       itemId: serviceName,
     };
 
-    const decision = this.policyEngine.evaluate(policies, request);
-
-    // Handle step-up approval: wait for user decision
-    if (!decision.allowed && decision.pendingApprovalId) {
-      const approved = await this.policyEngine.requestApproval(
-        decision.pendingApprovalId,
-        request,
-      );
-      if (!approved) {
-        decision.reason = "Step-up approval denied by user";
-        await this.logAccess(session, "get_credential", serviceName, decision);
-        return {
-          content: [
-            {
-              type: "text",
-              text: "Access denied: step-up approval was denied by the user",
-            },
-          ],
-          isError: true,
-        };
-      }
-      // User approved -- continue with credential retrieval
-      decision.allowed = true;
-      decision.reason = "Step-up approval granted by user";
-    }
+    const stepUp = await this.settleStepUp(
+      session,
+      request,
+      this.policyEngine.evaluate(policies, request),
+      "get_credential",
+      serviceName,
+    );
+    if (stepUp.kind === "done") return stepUp.result;
+    const { decision } = stepUp;
 
     await this.logAccess(session, "get_credential", serviceName, decision);
 
     if (!decision.allowed) {
-      return {
-        content: [{ type: "text", text: `Access denied: ${decision.reason}` }],
-        isError: true,
-      };
+      return toolError(`Access denied: ${decision.reason}`);
     }
 
     const credential = await this.bridge.getCredential(
@@ -341,15 +326,7 @@ export class AuthBoxMCPServer {
       serviceName,
     );
     if (!credential) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `No credential found for service: ${serviceName}`,
-          },
-        ],
-        isError: true,
-      };
+      return toolError(`No credential found for service: ${serviceName}`);
     }
 
     // Filter fields if requested
@@ -377,46 +354,42 @@ export class AuthBoxMCPServer {
       itemId: serviceName,
     };
 
-    const decision = this.policyEngine.evaluate(policies, request);
+    const stepUp = await this.settleStepUp(
+      session,
+      request,
+      this.policyEngine.evaluate(policies, request),
+      "proxy_request",
+      serviceName,
+    );
+    if (stepUp.kind === "done") return stepUp.result;
+    const { decision } = stepUp;
 
-    // Handle step-up approval for proxy requests
-    if (!decision.allowed && decision.pendingApprovalId) {
-      const approved = await this.policyEngine.requestApproval(
-        decision.pendingApprovalId,
-        request,
-      );
-      if (!approved) {
-        decision.reason = "Step-up approval denied by user";
-        await this.logAccess(session, "proxy_request", serviceName, decision);
-        return {
-          content: [
-            {
-              type: "text",
-              text: "Access denied: step-up approval was denied by the user",
-            },
-          ],
-          isError: true,
-        };
-      }
-      decision.allowed = true;
-      decision.reason = "Step-up approval granted by user";
+    if (!decision.allowed) {
+      await this.logAccess(session, "proxy_request", serviceName, decision);
+      return toolError(`Access denied: ${decision.reason}`);
+    }
+
+    // Sanitize before the "allowed" audit row is written, so a request the
+    // SSRF/host-binding checks block is audited as denied, never as allowed.
+    let proxyReq: ProxyRequest;
+    try {
+      proxyReq = await sanitizeProxyRequest(serviceName, {
+        method: args.method as string,
+        url: args.url as string,
+        headers: args.headers as Record<string, string> | undefined,
+        body: args.body as string | undefined,
+      });
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : "Proxy request blocked";
+      await this.logAccess(session, "proxy_request", serviceName, {
+        allowed: false,
+        reason,
+        appliedPolicies: decision.appliedPolicies,
+      });
+      return toolError(`Proxy request blocked: ${reason}`);
     }
 
     await this.logAccess(session, "proxy_request", serviceName, decision);
-
-    if (!decision.allowed) {
-      return {
-        content: [{ type: "text", text: `Access denied: ${decision.reason}` }],
-        isError: true,
-      };
-    }
-
-    const proxyReq = await sanitizeProxyRequest(serviceName, {
-      method: args.method as string,
-      url: args.url as string,
-      headers: args.headers as Record<string, string> | undefined,
-      body: args.body as string | undefined,
-    });
 
     try {
       const response = await this.bridge.proxyRequest(
@@ -438,16 +411,67 @@ export class AuthBoxMCPServer {
         ],
       };
     } catch (err) {
+      return toolError(
+        `Proxy request failed: ${err instanceof Error ? err.message : "Unknown error"}`,
+      );
+    }
+  }
+
+  /**
+   * When `decision` waits on step-up, ask the user and settle it. A refusal or
+   * timeout is audited here and returned as the tool's answer (`done`). On
+   * approval the request is judged again on freshly read policies, since the
+   * prompt can stay open for up to a day, and that can still deny; the caller
+   * audits the `continue` decision. Any other decision continues unchanged.
+   */
+  private async settleStepUp(
+    session: MCPSession,
+    request: AccessRequest,
+    decision: AccessDecision,
+    auditAction: CredentialAuditAction,
+    resourceId: string,
+  ): Promise<StepUpOutcome> {
+    if (decision.allowed || !decision.pendingApprovalId) {
+      return { kind: "continue", decision };
+    }
+
+    const approved = await this.policyEngine.requestApproval(
+      decision.pendingApprovalId,
+      request,
+      decision.approvalTimeoutMs,
+    );
+    if (!approved) {
+      await this.logAccess(session, auditAction, resourceId, {
+        ...decision,
+        reason: "Step-up approval denied by user",
+      });
       return {
-        content: [
-          {
-            type: "text",
-            text: `Proxy request failed: ${err instanceof Error ? err.message : "Unknown error"}`,
-          },
-        ],
-        isError: true,
+        kind: "done",
+        result: toolError("Access denied: step-up approval was denied by the user"),
       };
     }
+
+    let freshPolicies: AgentPolicy[];
+    try {
+      freshPolicies = await this.bridge.getPolicies(session.agentId);
+    } catch (err) {
+      // Fail closed, and still leave an audit row for the approved request.
+      await this.logAccess(session, auditAction, resourceId, {
+        ...decision,
+        allowed: false,
+        reason: `Policy re-check after approval failed: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      });
+      return {
+        kind: "done",
+        result: toolError("Access denied: policies could not be re-checked after approval"),
+      };
+    }
+    return {
+      kind: "continue",
+      decision: this.policyEngine.commitStepUp(freshPolicies, request, decision),
+    };
   }
 
   private async toolListServices(
@@ -463,10 +487,7 @@ export class AuthBoxMCPServer {
     await this.logAccess(session, "list_services", undefined, decision);
 
     if (!decision.allowed) {
-      return {
-        content: [{ type: "text", text: `Access denied: ${decision.reason}` }],
-        isError: true,
-      };
+      return toolError(`Access denied: ${decision.reason}`);
     }
 
     // Policy item scopes name services, so hide the ones this agent may not use.
@@ -500,9 +521,20 @@ export class AuthBoxMCPServer {
           policies: decision.appliedPolicies,
         },
       });
-    } catch {
-      // Audit logging should not break the request flow
+    } catch (err) {
+      // A failed audit write must not break the request flow, but a silently
+      // dead audit trail in a credential vault has to be visible.
+      console.error("[authbox-mcp] audit log write failed:", err);
     }
+  }
+
+  private sendError(
+    ws: WebSocket,
+    id: JsonRpcResponse["id"],
+    code: number,
+    message: string,
+  ): void {
+    this.send(ws, { jsonrpc: "2.0", id, error: { code, message } });
   }
 
   private send(ws: WebSocket, message: JsonRpcResponse): void {

@@ -68,7 +68,7 @@ export default function VaultLayout({
           <div className="flex items-center gap-2 mt-3">
             <span className="pulse-secure" />
             <p className="text-xs text-[var(--muted-foreground)]">
-              {status === 'unlocked' ? 'Vault Unlocked' : status === 'loading' ? 'Loading...' : 'Vault Locked'}
+              {status === 'unlocked' ? 'Vault Unlocked' : 'Vault Locked'}
             </p>
           </div>
         </div>

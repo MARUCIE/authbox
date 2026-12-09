@@ -25,7 +25,12 @@ type SessionRepository interface {
 	DeleteByUserID(ctx context.Context, userID uuid.UUID) error
 	ListByUserID(ctx context.Context, userID uuid.UUID) ([]Session, error)
 	DeleteByID(ctx context.Context, sessionID uuid.UUID, userID uuid.UUID) error
+	// TouchSession records activity on a session. It writes at most once a
+	// minute per session; a touch within a minute of the last one is a no-op.
 	TouchSession(ctx context.Context, tokenHash []byte) error
+	// DeleteExpired removes every session past its expiry and returns how
+	// many it removed.
+	DeleteExpired(ctx context.Context) (int64, error)
 }
 
 // VaultRepository defines the contract for vault persistence.

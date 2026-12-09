@@ -4,22 +4,19 @@ import { redirect } from "next/navigation";
 import { PageShell } from "../../../components/page-shell";
 import { APIRequestError, createPlatform } from "../../../lib/api";
 import { recordPublicEvent } from "../../../lib/public-telemetry-store";
+import {
+  readNewPlatformSearchParams,
+  type NewPlatformSearchParams
+} from "../../../lib/new-platform-search-params";
 
 export const dynamic = "force-dynamic";
 
 type NewPlatformPageProps = {
-  searchParams?: Promise<{
-    created?: string;
-    error?: string;
-    source?: string;
-    tenant_id?: string;
-  }>;
+  searchParams?: Promise<NewPlatformSearchParams>;
 };
 
 export default async function NewPlatformPage({ searchParams }: NewPlatformPageProps) {
-  const resolvedSearchParams = await searchParams;
-  const source = resolvedSearchParams?.source || "direct";
-  const tenantId = resolvedSearchParams?.tenant_id || "public";
+  const { source, tenantId, errorMessage } = readNewPlatformSearchParams(await searchParams);
 
   recordPublicEvent({
     event: "ONBOARDING_ENTRY_VIEW",
@@ -67,10 +64,6 @@ export default async function NewPlatformPage({ searchParams }: NewPlatformPageP
     revalidatePath("/platforms");
     redirect("/platforms?created=1");
   }
-
-  const errorMessage = resolvedSearchParams?.error
-    ? decodeURIComponent(resolvedSearchParams.error)
-    : "";
 
   return (
     <PageShell

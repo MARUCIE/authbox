@@ -35,7 +35,10 @@ final class AuthorizationCenter: ObservableObject {
     private lazy var broker = AuthorizationBroker(
         engine: engine, audit: audit,
         capabilities: { [weak self] in
-            Dictionary(uniqueKeysWithValues: (self?.capabilities ?? []).map { ($0.id, $0) })
+            // uniquingKeysWith: persisted duplicate ids (from the old
+            // count-based minting) must not trap the broker on every request.
+            Dictionary((self?.capabilities ?? []).map { ($0.id, $0) },
+                       uniquingKeysWith: { first, _ in first })
         })
 
     init(engine: PolicyEngine? = nil,
@@ -112,7 +115,16 @@ final class AuthorizationCenter: ObservableObject {
                              maxRequests: Int? = nil,
                              windowSeconds: Int? = nil,
                              requireStepUp: Bool) -> IssuedAgentGrant {
-        let agentId = "agent_\(name.lowercased().replacingOccurrences(of: " ", with: "_"))_\(capabilities.count)"
+        // A random suffix, not capabilities.count: grant/revoke sequences made
+        // count-based ids collide, and duplicate ids crashed the broker's
+        // capability dictionary on every incoming request after relaunch.
+        // Re-draw on the (32-bit, unlikely) chance the suffix hits a live id, so
+        // uniqueness holds against the current grant set, not just in probability.
+        let slug = name.lowercased().replacingOccurrences(of: " ", with: "_")
+        var agentId = ""
+        repeat {
+            agentId = "agent_\(slug)_\(UUID().uuidString.prefix(8).lowercased())"
+        } while capabilities.contains(where: { $0.id == agentId })
         var policies: [AgentPolicy] = []
         let stamp = Date(timeIntervalSince1970: 0)
         if !allowedItemTypes.isEmpty {
@@ -159,9 +171,16 @@ final class AuthorizationCenter: ObservableObject {
     /// on-disk vault store so QuickConnect-imported keys are visible everywhere.
     @discardableResult
     func quickConnect(content: String, agentName: String, vaultKey: Data,
-                      importer: ProviderImportService? = nil) throws -> QuickConnectService.Outcome {
-        let imp = importer ?? ProviderImportService(
-            vault: VaultService(store: (try? VaultStore()) ?? (try! VaultStore(inMemory: true))))
+                      importer: ProviderImportService? = nil,
+                      makeStore: (() throws -> VaultStore)? = nil) throws -> QuickConnectService.Outcome {
+        // WRITE path: never fall back to a throwaway in-memory store. With that
+        // fallback a failed persistent-store open still reported "Imported N
+        // credentials" and issued an agent token, while the credentials were
+        // invisible everywhere else and vanished at quit. The open error now
+        // propagates to the caller, which shows "Quick Connect failed".
+        // `makeStore` replaces the persistent-store open in tests.
+        let imp = try importer ?? ProviderImportService(
+            vault: VaultService(store: makeStore?() ?? VaultStore()))
         let outcome = try QuickConnectService(importer: imp, registrar: self)
             .connect(content: content, agentName: agentName, vaultKey: vaultKey)
         if !brokerRunning { startBroker() }
@@ -289,8 +308,7 @@ struct AuthorizationsView: View {
             set: { if !$0 { issuedToken = nil } })) {
             Button("Copy") {
                 if let t = issuedToken {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(t, forType: .string)
+                    SecretPasteboard.copy(t)
                 }
                 issuedToken = nil; quickConnectNote = nil
             }
@@ -387,6 +405,10 @@ struct AuthorizationsView: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(cap.name).font(.body.weight(.medium))
+                        // The agent presents this id with its token; it has a random
+                        // suffix, so the operator cannot derive it and must read it here.
+                        Text(cap.id).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                            .textSelection(.enabled)
                         Text(cap.policies.map { $0.policyType.rawValue }.joined(separator: " · "))
                             .font(.caption2).foregroundStyle(.secondary)
                     }

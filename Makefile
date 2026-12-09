@@ -4,7 +4,7 @@ COMPOSE_FILE := docker-compose.yml
 .PHONY: help setup dev dev-api dev-full build test typecheck lint clean up down restart logs status health \
         shell-api shell-web shell-db logs-api logs-web \
         migrate migrate-down migrate-status test-crypto test-api \
-        full-loop-check postmortem-scan risk-classify release-gate agent-route agent-design-check
+        full-loop-check postmortem-scan postmortem-scan-test risk-classify release-gate agent-route agent-design-check
 
 # ─── Setup ────────────────────────────────────────────────────────────────────
 
@@ -131,6 +131,9 @@ full-loop-check: ## Run full-loop closure check (entry/system/contract/verificat
 
 postmortem-scan: ## Run postmortem trigger scan (local gate)
 	@scripts/postmortem_scan.sh --base $${BASE:-HEAD~1} --head $${HEAD:-HEAD}
+
+postmortem-scan-test: ## Self-test the postmortem trigger scan
+	@bash scripts/postmortem_scan_test.sh
 
 risk-classify: ## Classify release risk (P0/P1/P2)
 	@scripts/release_risk_classify.sh --base $${BASE:-HEAD~1} --head $${HEAD:-HEAD}
