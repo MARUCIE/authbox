@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 
-export type VaultStatus = 'locked' | 'unlocked' | 'loading';
+export type VaultStatus = 'locked' | 'unlocked';
 
 interface VaultState {
   // Auth state
@@ -26,7 +26,6 @@ interface VaultState {
    */
   openLocalVault: (vaultKey: Uint8Array) => void;
   lockVault: () => void;
-  setItems: (items: Map<string, DecryptedVaultItem>) => void;
   addItem: (item: DecryptedVaultItem) => void;
   updateItem: (id: string, item: DecryptedVaultItem) => void;
   removeItem: (id: string) => void;
@@ -91,8 +90,6 @@ export const useVaultStore = create<VaultState>((set) => ({
 
   lockVault: () =>
     set({ vaultKey: null, status: 'locked', items: new Map() }),
-
-  setItems: (items) => set({ items }),
 
   addItem: (item) =>
     set((state) => {
