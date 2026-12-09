@@ -581,6 +581,108 @@ describe("AuthBoxMCPServer request handling", () => {
     ws.close();
   });
 
+  it.each([
+    ["get_credential", { service_name: "GitHub" }, "get_credential"],
+    ["proxy_authenticated_request", { service_name: "GitHub", method: "GET", url: "https://github.com/x" }, "proxy_request"],
+  ])("answers and audits a refused or unverifiable %s step-up exactly", async (tool, args, auditAction) => {
+    const audit: AuditEvent[] = [];
+    let policyReads = 0;
+    let approve = false;
+    startServer({
+      ...bridge(),
+      getPolicies: async () => {
+        policyReads += 1;
+        // Read 1 is the refused call; read 3 is the re-check after approval.
+        if (policyReads === 3) throw new Error("policy store down");
+        return [rule("stepup", "step_up", 10, { requireApproval: true })];
+      },
+      logAudit: async (e) => {
+        audit.push(e);
+      },
+      notifyApproval: (approval) => {
+        queueMicrotask(() => server?.resolveApproval(approval.id, approve));
+      },
+    });
+    const ws = await connect();
+
+    const refused = (await call(ws, 31, tool, args)).result as ToolResult;
+    approve = true;
+    const unverified = (await call(ws, 32, tool, args)).result as ToolResult;
+
+    expect(refused).toEqual({
+      content: [{ type: "text", text: "Access denied: step-up approval was denied by the user" }],
+      isError: true,
+    });
+    expect(unverified).toEqual({
+      content: [{ type: "text", text: "Access denied: policies could not be re-checked after approval" }],
+      isError: true,
+    });
+    const row = (reason: string) => ({
+      actorType: "agent",
+      actorId: "a",
+      userId: "u",
+      action: auditAction,
+      resourceType: "credential",
+      resourceId: "GitHub",
+      decision: "denied",
+      metadata: { reason, policies: ["stepup"] },
+    });
+    expect(audit).toEqual([
+      row("Step-up approval denied by user"),
+      row("Policy re-check after approval failed: policy store down"),
+    ]);
+    ws.close();
+  });
+
+  it("answers JSON-RPC errors with their exact code, message and id", async () => {
+    startServer({
+      ...bridge(),
+      getPolicies: async () => {
+        throw new Error("policy store down");
+      },
+    });
+    const ws = await connect();
+    const send = (raw: string) => {
+      const reply = nextMessage(ws);
+      ws.send(raw);
+      return reply;
+    };
+
+    expect(await send("{not json")).toEqual({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
+    expect(await send("[1]")).toEqual({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } });
+    expect(await send(JSON.stringify({ id: 5, method: 1 }))).toEqual({
+      jsonrpc: "2.0",
+      id: 5,
+      error: { code: -32600, message: "Invalid Request" },
+    });
+    expect(await send(JSON.stringify({ id: 6, method: "nope" }))).toEqual({
+      jsonrpc: "2.0",
+      id: 6,
+      error: { code: -32601, message: "Method not found: nope" },
+    });
+    expect(await send(JSON.stringify({ id: 7, method: "tools/call", params: { name: "get_credential" } }))).toEqual({
+      jsonrpc: "2.0",
+      id: 7,
+      error: { code: -32603, message: "policy store down" },
+    });
+    ws.close();
+  });
+
+  it("answers an unknown tool and a missing credential as tool errors", async () => {
+    startServer({ ...bridge(), getPolicies: async () => [rule("open", "action_perm", 0, {})] });
+    const ws = await connect();
+
+    expect((await call(ws, 41, "nope", {})).result).toEqual({
+      content: [{ type: "text", text: "Unknown tool: nope" }],
+      isError: true,
+    });
+    expect((await call(ws, 42, "get_credential", { service_name: "GitHub" })).result).toEqual({
+      content: [{ type: "text", text: "No credential found for service: GitHub" }],
+      isError: true,
+    });
+    ws.close();
+  });
+
   it("opens at most three approval prompts for a flood of step-up calls", async () => {
     const notify = vi.fn();
     startServer({
