@@ -7,7 +7,7 @@ import { recordPublicEvent } from "../../../lib/public-telemetry-store";
 import {
   readNewPlatformSearchParams,
   type NewPlatformSearchParams
-} from "../../../lib/public-telemetry-input";
+} from "../../../lib/new-platform-search-params";
 
 export const dynamic = "force-dynamic";
 
