@@ -63,4 +63,89 @@ final class VaultBlobCodecTests: XCTestCase {
             XCTAssertEqual(error as? VaultBlobCodec.CodecError, .missingField(VaultBlobCodec.Field.ciphertext))
         }
     }
+
+    func testNonUUIDRecordNameThrowsInsteadOfMintingAnId() throws {
+        // A valid ciphertext under a non-UUID recordName must be rejected, not
+        // decoded to a fresh random id (which would duplicate the item per fetch).
+        let valid = try VaultBlobCodec.makeRecord(
+            id: UUID(), plaintextJSON: plaintextJSON, vaultKey: vaultKey,
+            updatedAt: Date(timeIntervalSince1970: 1), zoneID: zoneID
+        )
+        let record = CKRecord(recordType: VaultBlobCodec.recordType,
+                              recordID: CKRecord.ID(recordName: "not-a-uuid", zoneID: zoneID))
+        for key in [VaultBlobCodec.Field.ciphertext, VaultBlobCodec.Field.nonce,
+                    VaultBlobCodec.Field.tag, VaultBlobCodec.Field.updatedAt] {
+            record[key] = valid[key]
+        }
+        XCTAssertThrowsError(try VaultBlobCodec.decode(record, vaultKey: vaultKey)) { error in
+            XCTAssertEqual(error as? VaultBlobCodec.CodecError, .malformedRecordName("not-a-uuid"))
+        }
+    }
+
+    func testMakeRecordBuildsOnConflictBaseRecord() throws {
+        // After `.serverRecordChanged` the re-push must reuse the server record
+        // (same instance, so its change tag survives) with the local fields.
+        let id = UUID()
+        let server = try VaultBlobCodec.makeRecord(
+            id: id, plaintextJSON: "{}", vaultKey: vaultKey,
+            updatedAt: Date(timeIntervalSince1970: 1), zoneID: zoneID
+        )
+        let localAt = Date(timeIntervalSince1970: 2)
+        let rebuilt = try VaultBlobCodec.makeRecord(
+            id: id, plaintextJSON: plaintextJSON, vaultKey: vaultKey,
+            updatedAt: localAt, zoneID: zoneID, baseRecord: server
+        )
+        XCTAssertTrue(rebuilt === server)
+        let decoded = try VaultBlobCodec.decode(rebuilt, vaultKey: vaultKey)
+        XCTAssertEqual(decoded.plaintextJSON, plaintextJSON)
+        XCTAssertEqual(decoded.updatedAt, localAt)
+    }
+
+    // MARK: `.serverRecordChanged` resolution (last-write-wins via VaultSyncReconciler)
+
+    private let conflictID = UUID(uuidString: "00000000-0000-0000-0000-0000000000C0")!
+
+    private func serverRecord(updatedAt: Date?) throws -> CKRecord {
+        guard let updatedAt else {
+            // A server record written without `updatedAt`.
+            return CKRecord(recordType: VaultBlobCodec.recordType,
+                            recordID: CKRecord.ID(recordName: conflictID.uuidString, zoneID: zoneID))
+        }
+        return try VaultBlobCodec.makeRecord(
+            id: conflictID, plaintextJSON: "{}", vaultKey: vaultKey,
+            updatedAt: updatedAt, zoneID: zoneID
+        )
+    }
+
+    func testConflictLocalNewerWins() throws {
+        XCTAssertTrue(VaultBlobCodec.localEditWinsConflict(
+            localUpdatedAt: Date(timeIntervalSince1970: 2_000),
+            serverRecord: try serverRecord(updatedAt: Date(timeIntervalSince1970: 1_000))))
+    }
+
+    func testConflictServerNewerWins() throws {
+        XCTAssertFalse(VaultBlobCodec.localEditWinsConflict(
+            localUpdatedAt: Date(timeIntervalSince1970: 1_000),
+            serverRecord: try serverRecord(updatedAt: Date(timeIntervalSince1970: 2_000))))
+    }
+
+    func testConflictTieKeepsServerCopy() throws {
+        // The backend's upsert adopts the server copy on a tie, so nothing is re-pushed.
+        let t = Date(timeIntervalSince1970: 1_000)
+        XCTAssertFalse(VaultBlobCodec.localEditWinsConflict(
+            localUpdatedAt: t, serverRecord: try serverRecord(updatedAt: t)))
+    }
+
+    func testConflictServerWithoutUpdatedAtLoses() throws {
+        XCTAssertTrue(VaultBlobCodec.localEditWinsConflict(
+            localUpdatedAt: Date(timeIntervalSince1970: 1_000),
+            serverRecord: try serverRecord(updatedAt: nil)))
+    }
+
+    func testConflictNonUUIDRecordNameNeverWins() {
+        let record = CKRecord(recordType: VaultBlobCodec.recordType,
+                              recordID: CKRecord.ID(recordName: "not-a-uuid", zoneID: zoneID))
+        XCTAssertFalse(VaultBlobCodec.localEditWinsConflict(
+            localUpdatedAt: Date(timeIntervalSince1970: 1_000), serverRecord: record))
+    }
 }

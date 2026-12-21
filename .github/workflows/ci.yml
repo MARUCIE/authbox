@@ -40,6 +40,8 @@ jobs:
           node-version: "22"
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Web typecheck waits for web build
+        run: node scripts/turbo_typecheck_order_check.mjs
       - name: Build, typecheck and test
         run: >-
           pnpm turbo run build typecheck test

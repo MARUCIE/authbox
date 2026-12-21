@@ -32,12 +32,23 @@ public struct TOTP: Equatable {
         account: String? = nil
     ) {
         self.secret = secret
-        self.digits = digits
-        self.period = period
+        // Defensive clamps to the range `parse` accepts: a stored item with
+        // hostile digits/period (e.g. saved before parse-side validation
+        // existed) must never trap in code(at:) (10^digits overflow, division by
+        // a zero period) every render.
+        self.digits = min(max(digits, TOTP.digitsRange.lowerBound), TOTP.digitsRange.upperBound)
+        self.period = min(max(period, TOTP.periodRange.lowerBound), TOTP.periodRange.upperBound)
         self.algorithm = algorithm
         self.issuer = issuer
         self.account = account
     }
+
+    /// Accepted `digits`: RFC 4226 truncation yields a 31-bit value, which has
+    /// at most 10 decimal digits. Same bounds as the TS engine.
+    static let digitsRange = 1...10
+    /// Accepted `period` (seconds): below 1 the counter divides by zero; the cap
+    /// is 2^53 - 1, the largest integer the TS engine holds exactly.
+    static let periodRange = 1...9_007_199_254_740_991
 
     // MARK: - Code generation
 
@@ -77,9 +88,10 @@ public struct TOTP: Equatable {
             (UInt32(mac[offset + 2]) << 8) |
             (UInt32(mac[offset + 3]))
 
-        let modulo = UInt32(pow(10, Double(digits)))
-        let number = binary % modulo
-        return String(format: "%0\(digits)d", number)
+        // UInt64: 10^10 does not fit in UInt32. Zero-pad to `digits`.
+        let modulo = UInt64(pow(10, Double(digits)))
+        let number = String(UInt64(binary) % modulo)
+        return String(repeating: "0", count: max(0, digits - number.count)) + number
     }
 
     /// The code split into two groups for display, e.g. "123 456".
@@ -105,14 +117,24 @@ public struct TOTP: Equatable {
 
         guard let comps = URLComponents(string: trimmed),
               comps.host?.lowercased() == "totp" else { return nil }
-        let query = Dictionary(uniqueKeysWithValues:
-            (comps.queryItems ?? []).map { ($0.name.lowercased(), $0.value ?? "") })
+        // uniquingKeysWith: a crafted URI with duplicate query keys must not
+        // trap (Dictionary(uniqueKeysWithValues:) crashes on duplicates).
+        let query = Dictionary(
+            (comps.queryItems ?? []).map { ($0.name.lowercased(), $0.value ?? "") },
+            uniquingKeysWith: { first, _ in first })
 
         guard let secretB32 = query["secret"],
               let secret = base32Decode(secretB32), !secret.isEmpty else { return nil }
 
-        let digits = query["digits"].flatMap { Int($0) } ?? 6
-        let period = query["period"].flatMap { Int($0) } ?? 30
+        // Hostile QR input: digits outside 1...10 breaks hotp's 10^digits and a
+        // period <= 0 divides by zero. Only values that break the code math are
+        // rejected; the leading-integer read ("30s" -> 30) and every in-range
+        // value keep working, because stored items re-parse on every render.
+        // Same rule as the TS engine (parseOtpauth), so one stored URI behaves
+        // the same on web and iOS.
+        guard let digits = queryInt(query["digits"], default: 6),
+              let period = queryInt(query["period"], default: 30),
+              digitsRange.contains(digits), periodRange.contains(period) else { return nil }
         let algo = query["algorithm"].flatMap { Algorithm(rawValue: $0.uppercased()) } ?? .sha1
 
         // Label = "/Issuer:account"; issuer query param overrides the label prefix.
@@ -132,6 +154,35 @@ public struct TOTP: Equatable {
 
         return TOTP(secret: secret, digits: digits, period: period,
                     algorithm: algo, issuer: issuer, account: account)
+    }
+
+    /// An otpauth integer query value, read as JavaScript's
+    /// `Number.parseInt(raw, 10)` reads it so web and iOS agree: absent or empty
+    /// takes `fallback`; otherwise leading whitespace, an optional sign, then the
+    /// leading ASCII digits ("30s" -> 30, "6.5" -> 6). Nil when there is no
+    /// leading digit or the value overflows Int (out of range either way).
+    private static func queryInt(_ raw: String?, default fallback: Int) -> Int? {
+        guard let raw, !raw.isEmpty else { return fallback }
+        let bytes = Array(raw.drop(while: { $0.isWhitespace }).utf8)
+        var index = 0
+        var negative = false
+        if index < bytes.count, bytes[index] == UInt8(ascii: "+") || bytes[index] == UInt8(ascii: "-") {
+            negative = bytes[index] == UInt8(ascii: "-")
+            index += 1
+        }
+        var value = 0
+        var sawDigit = false
+        while index < bytes.count,
+              bytes[index] >= UInt8(ascii: "0"), bytes[index] <= UInt8(ascii: "9") {
+            let (shifted, overflowA) = value.multipliedReportingOverflow(by: 10)
+            let (next, overflowB) = shifted.addingReportingOverflow(Int(bytes[index] - UInt8(ascii: "0")))
+            if overflowA || overflowB { return nil }
+            value = next
+            sawDigit = true
+            index += 1
+        }
+        guard sawDigit else { return nil }
+        return negative ? -value : value
     }
 
     /// Render this account back into a canonical `otpauth://totp/...` URI. Lets a
@@ -188,14 +239,19 @@ public struct TOTP: Equatable {
         return output
     }
 
-    /// Decode an RFC 4648 base32 string (case-insensitive, padding and spaces
-    /// tolerated) into raw bytes. Returns nil on an invalid character.
+    /// Decode an RFC 4648 base32 string (case-insensitive; spaces, dashes and
+    /// trailing `=` padding tolerated) into raw bytes. Returns nil on an
+    /// invalid character or an embedded `=`. Leftover bits in the final
+    /// character are dropped, as other authenticators do: provider-random
+    /// secrets legitimately end in such a character, and stored items are
+    /// re-parsed on every render. Matches the TS engine.
     public static func base32Decode(_ string: String) -> Data? {
-        let cleaned = string
+        // Only trailing padding is legal; an embedded "=" is a corrupt secret.
+        var cleaned = string
             .uppercased()
-            .replacingOccurrences(of: "=", with: "")
             .replacingOccurrences(of: " ", with: "")
             .replacingOccurrences(of: "-", with: "")
+        while cleaned.hasSuffix("=") { cleaned.removeLast() }
         guard !cleaned.isEmpty else { return nil }
 
         var lookup = [Character: UInt8]()
