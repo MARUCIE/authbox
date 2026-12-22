@@ -2,8 +2,9 @@ name: CI
 
 # Runs on every pull request (any base branch, so stacked PRs are checked too)
 # and on pushes to main. Covers the pnpm workspace members that ship (packages,
-# web, extension), the Go API, the architecture rules (ADR-007) and the
-# full-stack e2e against a real Postgres.
+# web, extension; console tests and types), the Go API with the race detector,
+# the architecture rules (ADR-007) and the full-stack e2e against a real
+# Postgres.
 on:
   pull_request:
   push:
@@ -40,10 +41,18 @@ jobs:
           node-version: "22"
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Web typecheck waits for web build
+        run: node scripts/turbo_typecheck_order_check.mjs
       - name: Build, typecheck and test
         run: >-
           pnpm turbo run build typecheck test
           --filter='./packages/*' --filter=@authbox/web --filter=@authbox/extension
+      # The console is not a turbo target here: its next build runs in the
+      # release gate. Its unit tests and typecheck run on every PR.
+      - name: Console tests and typecheck
+        run: |
+          pnpm --filter auth-box-console test
+          pnpm --filter auth-box-console typecheck
 
   go:
     runs-on: ubuntu-latest
@@ -69,8 +78,8 @@ jobs:
           go-version-file: services/api/go.mod
           cache-dependency-path: services/api/go.sum
       - run: go vet ./...
-      - name: Unit and architecture tests
-        run: go test ./...
+      - name: Unit and architecture tests (race detector)
+        run: go test -race ./...
       - name: Apply migrations
         run: go run ./cmd/api -migrate-only -migrations-dir ./migrations
       - name: Repository integration tests (real Postgres)

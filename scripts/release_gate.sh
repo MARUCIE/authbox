@@ -173,6 +173,7 @@ run_npm_audit_check() {
 
 echo "Layer A start: risk_level=$RISK_LEVEL" | tee "$LOG_DIR/layer_a_start.log"
 
+run_check "postmortem_scan_selftest" bash scripts/postmortem_scan_test.sh
 run_check "postmortem_scan" scripts/postmortem_scan.sh --base "$BASE" --head "$HEAD"
 
 if [[ "$TOUCHES_BACKEND" == "true" || "$RISK_LEVEL" == "P0" ]]; then

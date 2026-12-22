@@ -316,6 +316,35 @@ const HEALTH_CHECKS: Record<string, ProviderCheck> = {
 
 // ─── Health Check Executor ────────────────────────────────────────────────
 
+/** How long a provider may take to answer before the check ends in an error. */
+export const HEALTH_CHECK_TIMEOUT_MS = 15_000;
+
+/**
+ * The credential fields a health check sends, read from a decrypted vault
+ * item: its `credentials` (a JSON string or an object), else the flat item
+ * with `keyValue` as `api_key`. Null when the saved fields cannot be read.
+ */
+export function healthCheckFields(
+  data: Record<string, unknown>,
+): Record<string, string> | null {
+  const { credentials } = data;
+  if (!credentials) {
+    return { api_key: data.keyValue, ...data } as Record<string, string>;
+  }
+  let parsed: unknown = credentials;
+  if (typeof credentials === "string") {
+    try {
+      parsed = JSON.parse(credentials);
+    } catch {
+      return null;
+    }
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  return parsed as Record<string, string>;
+}
+
 /**
  * Check if a provider has a health check available.
  */
@@ -328,11 +357,13 @@ export function hasHealthCheck(providerId: string): boolean {
  *
  * @param providerId - Provider ID from the catalog
  * @param fields - Decrypted credential fields { api_key: "sk-...", org_id: "org-..." }
- * @returns Health check result
+ * @param timeoutMs - How long the provider may take to answer
+ * @returns Health check result; never rejects
  */
 export async function checkCredentialHealth(
   providerId: string,
   fields: Record<string, string>,
+  timeoutMs: number = HEALTH_CHECK_TIMEOUT_MS,
 ): Promise<HealthCheckResult> {
   const check = HEALTH_CHECKS[providerId];
   const startTime = Date.now();
@@ -347,6 +378,9 @@ export async function checkCredentialHealth(
     };
   }
 
+  const controller = new AbortController();
+  const { signal } = controller;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const url = typeof check.url === "function" ? check.url(fields) : check.url;
     const headers = check.headers(fields);
@@ -365,6 +399,7 @@ export async function checkCredentialHealth(
       method: check.method ?? "GET",
       headers,
       body: check.method === "POST" ? body : undefined,
+      signal,
     });
 
     const responseBody = await response.text().catch(() => "");
@@ -381,9 +416,15 @@ export async function checkCredentialHealth(
     return {
       providerId,
       status: "error",
-      message: err instanceof Error ? err.message : "Network error",
+      message: signal.aborted
+        ? "No answer from the provider"
+        : err instanceof Error
+          ? err.message
+          : "Network error",
       checkedAt: new Date().toISOString(),
       latencyMs: Date.now() - startTime,
     };
+  } finally {
+    clearTimeout(timer);
   }
 }

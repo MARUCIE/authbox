@@ -34,6 +34,11 @@ struct AuditFact: Identifiable, Codable, Equatable {
 /// (BROKER-AUDIT-01).
 struct AuditFileStore {
     let url: URL
+    /// Writes one sealed line to the open log handle. A seam so a failing disk
+    /// (ENOSPC mid-write) can be reproduced in tests; production uses the real write.
+    var write: (FileHandle, Data) throws -> Void = { handle, line in
+        try handle.write(contentsOf: line)
+    }
 
     func load() -> [AuditFact] {
         guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
@@ -43,14 +48,26 @@ struct AuditFileStore {
         }
     }
 
-    func append(_ fact: AuditFact) {
-        guard var line = try? JSONEncoder().encode(fact) else { return }
+    /// Returns false when the fact could NOT be sealed to disk (disk full,
+    /// unwritable path). Callers must not advance the head anchor past a fact
+    /// that never reached the file, or the next launch reports "TAMPERED" for
+    /// what was a write failure — while the decision record is genuinely lost.
+    /// A write that fails part-way is cut back to the previous end of file, so
+    /// no newline-less fragment is left for the next line to fuse with.
+    func append(_ fact: AuditFact) -> Bool {
+        guard var line = try? JSONEncoder().encode(fact) else { return false }
         line.append(0x0a)   // newline-delimited
         ensureFileExists()
-        guard let handle = try? FileHandle(forWritingTo: url) else { return }
+        guard let handle = try? FileHandle(forWritingTo: url) else { return false }
         defer { try? handle.close() }
-        _ = try? handle.seekToEnd()
-        try? handle.write(contentsOf: line)
+        guard let start = try? handle.seekToEnd() else { return false }
+        do {
+            try write(handle, line)
+            return true
+        } catch {
+            try? handle.truncate(atOffset: start)
+            return false
+        }
     }
 
     private func ensureFileExists() {
@@ -82,8 +99,16 @@ protocol AuditHeadAnchorStore: Sendable {
 /// Keychain-backed head anchor (generic password, device-local). Mirrors
 /// KeychainWrappedKeyStore's pattern.
 struct KeychainAuditHeadAnchor: AuditHeadAnchorStore {
-    private let service = "com.authbox.mac.audit"
-    private let account = "com.authbox.mac.audit-head-anchor"
+    private let service: String
+    private let account: String
+
+    /// The defaults name the app's one real anchor. Tests pass a unique account
+    /// so they exercise the real Keychain path without touching that anchor.
+    init(service: String = "com.authbox.mac.audit",
+         account: String = "com.authbox.mac.audit-head-anchor") {
+        self.service = service
+        self.account = account
+    }
 
     private func baseQuery() -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
@@ -103,11 +128,18 @@ struct KeychainAuditHeadAnchor: AuditHeadAnchorStore {
 
     func save(_ head: AuditHead) {
         guard let data = try? JSONEncoder().encode(head) else { return }
-        var q = baseQuery()
-        SecItemDelete(q as CFDictionary)
-        q[kSecValueData as String] = data
-        q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        SecItemAdd(q as CFDictionary, nil)
+        // Update in place first: delete-then-add has a crash window that loses
+        // the anchor entirely, after which trust-on-first-use re-adopts
+        // whatever chain is on disk — exactly the truncation the anchor
+        // exists to catch. Add only when no anchor exists yet.
+        let update: [String: Any] = [kSecValueData as String: data]
+        let status = SecItemUpdate(baseQuery() as CFDictionary, update as CFDictionary)
+        if status == errSecItemNotFound {
+            var q = baseQuery()
+            q[kSecValueData as String] = data
+            q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            SecItemAdd(q as CFDictionary, nil)
+        }
     }
 
     func clear() { SecItemDelete(baseQuery() as CFDictionary) }
@@ -185,11 +217,19 @@ final class AuditLog {
             seq: seq, timestamp: ts, agentId: intent.agentId, action: intent.action.rawValue,
             itemId: intent.itemId, allowed: effect.allowed, reason: effect.reason,
             prevHash: prev, hash: AuditLog.sha256Hex(canonical))
-        facts.append(fact)
-        store?.append(fact)   // SEC-002: seal to disk immediately
-        // BROKER-AUDIT-01: advance the out-of-file head anchor so a later deletion
-        // or truncation of this tail is detectable on next load.
-        anchor?.save(AuditHead(count: facts.count, headHash: fact.hash))
+        // SEC-002: seal to disk immediately. An in-memory log has no store and
+        // always "seals".
+        let sealedToDisk = store?.append(fact) ?? true
+        // BROKER-AUDIT-01: the in-memory chain, the file, and the head anchor
+        // stay in lockstep. A fact that failed to reach the file is NOT kept in
+        // `facts` and does NOT advance the anchor: keeping it would make the
+        // next successful append chain over a link the file does not have, and
+        // the next launch would report a legitimate chain as tampered. The
+        // decision itself still stands; only its audit record is lost.
+        if sealedToDisk {
+            facts.append(fact)
+            anchor?.save(AuditHead(count: facts.count, headHash: fact.hash))
+        }
         return fact
     }
 

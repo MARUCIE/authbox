@@ -26,9 +26,24 @@ test("metadata keeps a bounded number of short scalar entries", () => {
 });
 
 test("timestamps must parse", () => {
-  assert.equal(normalizeTimestamp("2026-11-27T08:00:00Z"), "2026-11-27T08:00:00.000Z");
-  assert.equal(normalizeTimestamp("not a date"), undefined);
-  assert.equal(normalizeTimestamp("x".repeat(100)), undefined);
+  const now = Date.parse("2026-11-27T09:00:00Z");
+  assert.equal(normalizeTimestamp("2026-11-27T08:00:00Z", now), "2026-11-27T08:00:00.000Z");
+  assert.equal(normalizeTimestamp("not a date", now), undefined);
+  assert.equal(normalizeTimestamp("x".repeat(100), now), undefined);
+});
+
+test("timestamps outside the server window fall back to server time", () => {
+  const now = Date.parse("2026-11-27T09:00:00Z");
+  const week = 7 * 24 * 60 * 60 * 1000;
+  const iso = (ms: number) => new Date(ms).toISOString();
+  assert.equal(normalizeTimestamp(iso(now - week), now), iso(now - week));
+  assert.equal(normalizeTimestamp(iso(now + 60_000), now), iso(now + 60_000));
+  assert.equal(normalizeTimestamp(iso(now - week - 1), now), undefined);
+  assert.equal(normalizeTimestamp(iso(now + 60_001), now), undefined);
+  assert.equal(normalizeTimestamp("1970-01-01T00:00:00Z", now), undefined);
+  assert.equal(normalizeTimestamp("2999-01-01T00:00:00Z", now), undefined);
+  // Without an explicit clock the real one is used.
+  assert.equal(normalizeTimestamp("2000-01-01T00:00:00Z"), undefined);
 });
 
 test("a body is cut off once it passes the limit, without a length header", async () => {

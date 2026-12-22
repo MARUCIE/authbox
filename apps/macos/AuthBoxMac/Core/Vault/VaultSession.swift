@@ -157,7 +157,17 @@ final class VaultSession: ObservableObject {
     /// Secure Enclave, persist the wrapped blob, and enter the unlocked state.
     /// The mnemonic itself is NEVER stored — it is the user's offline recovery.
     @discardableResult
-    func provisionAndUnlock(mnemonic: String) throws -> Bool {
+    func provisionAndUnlock(mnemonic rawMnemonic: String) throws -> Bool {
+        // The seed is derived from the exact string, so a phrase pasted one word
+        // per line must derive like the single-spaced phrase it represents.
+        let mnemonic = VaultSession.normalizeMnemonic(rawMnemonic)
+        // A phrase with a wrong word (checksum failure) would silently
+        // provision a vault with the WRONG keys: recovery appears to succeed
+        // and every derivation is wrong with no error, ever. Reject it before
+        // deriving anything.
+        guard Seed.validateMnemonic(mnemonic) else {
+            throw VaultSessionError.invalidMnemonic
+        }
         // SEC-008: zero the derived seed once the keys are extracted. The seed is
         // the root of all derived keys; it must not linger in this allocation
         // after provisioning. (The mnemonic String stays the user's offline
@@ -171,6 +181,13 @@ final class VaultSession: ObservableObject {
         isUnlocked = true
         armIdleTimer()
         return true
+    }
+
+    /// A typed recovery phrase with every run of spaces, tabs or line breaks
+    /// collapsed to one space and the ends trimmed. A single-spaced phrase is
+    /// returned unchanged.
+    static func normalizeMnemonic(_ phrase: String) -> String {
+        phrase.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
     func resetVault() throws {
@@ -249,6 +266,17 @@ struct KeychainWrappedKeyStore: WrappedKeyStore {
         let status = SecItemDelete(baseQuery() as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw KeychainError.unwrapFailed("SecItemDelete \(status)")
+        }
+    }
+}
+
+enum VaultSessionError: LocalizedError, Equatable {
+    case invalidMnemonic
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidMnemonic:
+            return "Invalid recovery phrase. Check spelling and word order."
         }
     }
 }

@@ -19,6 +19,7 @@ import {
 import {
   checkCredentialHealth,
   hasHealthCheck,
+  healthCheckFields,
   type HealthCheckResult,
   type HealthStatus,
 } from '@/lib/credential-health';
@@ -169,11 +170,16 @@ export default function ApiKeysPage() {
 
     setCheckingHealth((prev) => new Set(prev).add(item.id));
 
-    const fields = data?.credentials
-      ? (typeof data.credentials === 'string' ? JSON.parse(data.credentials) : data.credentials)
-      : { api_key: data?.keyValue, ...data };
-
-    const result = await checkCredentialHealth(providerId, fields as Record<string, string>);
+    const fields = healthCheckFields(data);
+    const result: HealthCheckResult = fields
+      ? await checkCredentialHealth(providerId, fields)
+      : {
+          providerId,
+          status: 'error',
+          message: 'The saved key could not be read',
+          checkedAt: new Date().toISOString(),
+          latencyMs: 0,
+        };
     setHealthResults((prev) => new Map(prev).set(item.id, result));
     setCheckingHealth((prev) => {
       const next = new Set(prev);

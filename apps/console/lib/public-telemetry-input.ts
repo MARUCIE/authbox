@@ -41,13 +41,25 @@ export function normalizeMetadata(input: unknown): Record<string, string> | unde
   return entries.length === 0 ? undefined : Object.fromEntries(entries);
 }
 
-/** A client timestamp is kept only if it parses; otherwise the server's time is used. */
-export function normalizeTimestamp(value: unknown): string | undefined {
+// A client clock may lag by up to a week (queued offline events) or run a
+// minute fast; anything further out would skew the dashboard's time windows
+// and trend buckets.
+export const MAX_TIMESTAMP_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+export const MAX_TIMESTAMP_LEAD_MS = 60 * 1000;
+
+/**
+ * A client timestamp is kept only if it parses and falls within
+ * [now - 7 days, now + 60 s]; otherwise (undefined) the server's time is used.
+ */
+export function normalizeTimestamp(value: unknown, nowMs: number = Date.now()): string | undefined {
   if (typeof value !== "string" || value.length > 40) {
     return undefined;
   }
   const at = Date.parse(value);
-  return Number.isNaN(at) ? undefined : new Date(at).toISOString();
+  if (Number.isNaN(at) || at < nowMs - MAX_TIMESTAMP_AGE_MS || at > nowMs + MAX_TIMESTAMP_LEAD_MS) {
+    return undefined;
+  }
+  return new Date(at).toISOString();
 }
 
 /**

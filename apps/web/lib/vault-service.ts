@@ -117,6 +117,10 @@ export async function createVaultItem(
     tag: toBase64(encrypted.tag),
   });
 
+  // The vault may have been locked, signed out or replaced (/create, /restore)
+  // while the request was in flight: never put this vault's plaintext there.
+  if (getStoreState().vaultKey !== vaultKey) return response.id;
+
   // Add to local store
   const newItem: DecryptedVaultItem = {
     id: response.id,
@@ -169,6 +173,9 @@ export async function updateVaultItem(
     nonce: toBase64(encrypted.nonce),
     tag: toBase64(encrypted.tag),
   });
+
+  // Same rule as createVaultItem: a write that began under another key stays out.
+  if (getStoreState().vaultKey !== vaultKey) return;
 
   vaultGeneration++;
   useVaultStore.getState().updateItem(itemId, {

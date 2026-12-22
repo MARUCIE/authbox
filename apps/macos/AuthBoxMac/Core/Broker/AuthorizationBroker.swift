@@ -29,12 +29,39 @@ final class AuthorizationBroker: ObservableObject {
     /// Resolves an agentId to its granted capability at decision time.
     private let capabilities: () -> [String: AgentCapability]
     private let queue = DispatchQueue(label: "com.authbox.mac.broker")
+    /// Clock for the failed-auth window; injectable so the window reset is testable.
+    private let now: () -> Date
+
+    // Failed-auth flood guard: unknown-agent / bad-token intents are sealed
+    // into the audit chain, and each seal is a file write plus a Keychain
+    // update. Without a cap, any local process can spam the loopback socket
+    // and grow audit-chain.jsonl without bound while stalling the UI. Intents
+    // beyond the window cap are still DENIED — only their individual seal is
+    // skipped.
+    private var failedAuthWindowStart = Date.distantPast
+    private var failedAuthCount = 0
+    static let failedAuthWindow: TimeInterval = 60
+    static let failedAuthSealCap = 20
+
+    /// True while the failed-auth seal budget for the current window lasts;
+    /// every call counts one failed attempt.
+    private func shouldSealFailedAuth() -> Bool {
+        let t = now()
+        if t.timeIntervalSince(failedAuthWindowStart) > Self.failedAuthWindow {
+            failedAuthWindowStart = t
+            failedAuthCount = 0
+        }
+        failedAuthCount += 1
+        return failedAuthCount <= Self.failedAuthSealCap
+    }
 
     init(engine: PolicyEngine, audit: AuditLog,
-         capabilities: @escaping () -> [String: AgentCapability]) {
+         capabilities: @escaping () -> [String: AgentCapability],
+         now: @escaping () -> Date = Date.init) {
         self.engine = engine
         self.audit = audit
         self.capabilities = capabilities
+        self.now = now
     }
 
     // MARK: - Lifecycle
@@ -95,12 +122,27 @@ final class AuthorizationBroker: ObservableObject {
     }
 
     private nonisolated func receive(on conn: NWConnection) {
-        conn.receiveMessage { [weak self] data, _, isComplete, error in
-            if let data, !data.isEmpty {
+        conn.receiveMessage { [weak self] data, context, _, error in
+            // NWProtocolWebSocket delivers every complete message with
+            // isComplete == true, so gating the re-arm on !isComplete answered
+            // only the FIRST request per connection and never cancelled dead
+            // sockets. Keep listening while the socket is healthy; tear it
+            // down on error, on the peer's close frame, or at end of stream
+            // (both of which arrive with error == nil).
+            let meta = context?.protocolMetadata(definition: NWProtocolWebSocket.definition)
+                as? NWProtocolWebSocket.Metadata
+            if meta?.opcode == .close || context?.isFinal == true {
+                conn.cancel()
+                return
+            }
+            // Only data frames carry intents; control frames are never parsed.
+            if let data, !data.isEmpty, meta?.opcode == .text || meta?.opcode == .binary {
                 self?.process(data, on: conn)
             }
-            if error == nil && !isComplete {
+            if error == nil {
                 self?.receive(on: conn)   // keep listening on a persistent socket
+            } else {
+                conn.cancel()
             }
         }
     }
@@ -130,11 +172,15 @@ final class AuthorizationBroker: ObservableObject {
         // socket. An unknown agent or a bad/absent bearer token is denied
         // fail-closed, and the attempt is still sealed into the audit chain so a
         // brute-force or impersonation attempt is itself a tamper-evident Fact.
+        // Failed-auth seals are capped per window (see shouldSealFailedAuth);
+        // the denial itself is unconditional.
         guard let capability = capabilities()[intent.agentId] else {
-            return sealed(intent, AccessEffect(allowed: false, reason: "Unknown agent", appliedPolicies: []))
+            let effect = AccessEffect(allowed: false, reason: "Unknown agent", appliedPolicies: [])
+            return shouldSealFailedAuth() ? sealed(intent, effect) : effect
         }
         guard AgentToken.matches(intent.token, storedHash: capability.tokenHash) else {
-            return sealed(intent, AccessEffect(allowed: false, reason: "Agent authentication failed", appliedPolicies: []))
+            let effect = AccessEffect(allowed: false, reason: "Agent authentication failed", appliedPolicies: [])
+            return shouldSealFailedAuth() ? sealed(intent, effect) : effect
         }
 
         var effect = engine.evaluate(capability.policies, intent: intent)

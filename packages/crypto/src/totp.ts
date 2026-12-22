@@ -84,6 +84,18 @@ export function formatCode(code: string): string {
 // --- Parsing ---
 
 /**
+ * Accepted otpauth `digits` range. RFC 4226 truncation yields a 31-bit value,
+ * which has at most 10 decimal digits; 0 or fewer digits has no code.
+ */
+const MIN_DIGITS = 1;
+const MAX_DIGITS = 10;
+/**
+ * Largest accepted `period` (seconds): the largest integer both this engine and
+ * TOTP.swift hold exactly. Below 1 the counter divides by zero or runs backwards.
+ */
+const MAX_PERIOD = Number.MAX_SAFE_INTEGER;
+
+/**
  * Parse an `otpauth://totp/...` URI (as encoded in an authenticator QR code) OR
  * a bare base32 secret. Returns null if no valid secret is found.
  */
@@ -109,10 +121,17 @@ export function parseOtpauth(raw: string): TOTPParams | null {
   const secret = base32Decode(secretB32);
   if (!secret || secret.length === 0) return null;
 
+  // Hostile or buggy QR codes can carry garbage here: digits=abc used to mint a
+  // literal "NaN" code and period=0 a BigInt(Infinity) throw downstream. Only
+  // values that break the code math are rejected; the leading-integer read
+  // ("30s" -> 30) and every in-range value keep working, because stored vault
+  // items re-parse their URI on every render. TOTP.swift applies the same rule.
   const digitsParam = url.searchParams.get("digits");
   const periodParam = url.searchParams.get("period");
-  const digits = digitsParam ? parseInt(digitsParam, 10) : 6;
-  const period = periodParam ? parseInt(periodParam, 10) : 30;
+  const digits = digitsParam ? Number.parseInt(digitsParam, 10) : 6;
+  const period = periodParam ? Number.parseInt(periodParam, 10) : 30;
+  if (!Number.isInteger(digits) || digits < MIN_DIGITS || digits > MAX_DIGITS) return null;
+  if (!Number.isInteger(period) || period < 1 || period > MAX_PERIOD) return null;
   const algoRaw = (url.searchParams.get("algorithm") ?? "SHA1").toUpperCase();
   const algorithm: OTPAlgorithm =
     algoRaw === "SHA256" || algoRaw === "SHA512" ? algoRaw : "SHA1";
@@ -120,7 +139,15 @@ export function parseOtpauth(raw: string): TOTPParams | null {
   // Label = "/Issuer:account"; the issuer query param overrides the label prefix.
   let issuer = url.searchParams.get("issuer") || undefined;
   let account: string | undefined;
-  const label = decodeURIComponent(url.pathname.replace(/^\//, ""));
+  const rawLabel = url.pathname.replace(/^\//, "");
+  let label: string;
+  try {
+    label = decodeURIComponent(rawLabel);
+  } catch {
+    // Malformed %-encoding in the label must not abort the parse (or a whole
+    // multi-line import): the secret is still usable.
+    label = rawLabel;
+  }
   if (label) {
     const colon = label.indexOf(":");
     if (colon >= 0) {
@@ -159,13 +186,21 @@ export function toOtpauthURI(params: TOTPParams): string {
 
 const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
-/** Decode an RFC 4648 base32 string (case-insensitive, padding/space tolerant). */
+/**
+ * Decode an RFC 4648 base32 string (case-insensitive; spaces, dashes and
+ * trailing `=` padding tolerated). Returns null on an invalid character or an
+ * embedded `=`. Leftover bits in the final character are dropped, as other
+ * authenticators and server libraries do: provider-random secrets whose length
+ * is not a multiple of 8 legitimately end in such a character, and stored
+ * vault items are re-parsed on every render.
+ */
 export function base32Decode(input: string): Uint8Array | null {
+  // Only trailing padding is legal; an embedded "=" is a corrupt secret.
   const cleaned = input
     .toUpperCase()
-    .replace(/=/g, "")
     .replace(/ /g, "")
-    .replace(/-/g, "");
+    .replace(/-/g, "")
+    .replace(/=+$/, "");
   if (cleaned.length === 0) return null;
 
   const lookup: Record<string, number> = {};

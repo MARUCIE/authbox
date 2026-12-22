@@ -20,7 +20,7 @@ type Step = 'generate' | 'backup' | 'verify' | 'password' | 'ready';
 
 export default function CreateVaultPage() {
   const router = useRouter();
-  const unlockVault = useVaultStore((s) => s.unlockVault);
+  const openLocalVault = useVaultStore((s) => s.openLocalVault);
 
   const [step, setStep] = useState<Step>('generate');
   const [mnemonic, setMnemonic] = useState('');
@@ -73,14 +73,14 @@ export default function CreateVaultPage() {
     const seed = mnemonicToSeed(mnemonic, masterPassword);
     const keys = deriveAllKeys(seed);
 
-    // Store vault key in memory (Zustand)
-    unlockVault(keys.vaultKey);
+    // Store the seed key in memory (Zustand); this also drops any server session.
+    openLocalVault(keys.vaultKey);
 
     setStep('ready');
 
     // Navigate to vault after brief delay
     setTimeout(() => router.push('/passwords'), 1500);
-  }, [mnemonic, masterPassword, confirmPassword, unlockVault, router]);
+  }, [mnemonic, masterPassword, confirmPassword, openLocalVault, router]);
 
   return (
     <>
