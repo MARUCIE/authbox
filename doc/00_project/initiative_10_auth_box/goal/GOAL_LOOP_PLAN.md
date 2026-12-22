@@ -278,7 +278,7 @@ no merge, keys, signing, deploys, migrations, crypto changes or dependency upgra
 
 ### Round 6 behavior changes
 
-- R6-1: "aaaaaaaaaaaa" shows Fair (was Strong), "123456789012" Weak (was Fair). The generator's own estimate and
+- R6-1: "aaaaaaaaaaaa" shows Fair (was Strong), "123456789012" Weak (was Strong). The generator's own estimate and
   the 12-character minimum are unchanged.
 - R6-2: a provider silent for 15 s now ends in an `error` result; before, the check never ended.
 - R6-3: status 400 -> 413 and new error code `PAYLOAD_TOO_LARGE` for oversized bodies only.
