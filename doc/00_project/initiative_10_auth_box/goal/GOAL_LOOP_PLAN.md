@@ -260,6 +260,32 @@ dependency upgrades.
 
 - D5 legacy iOS records without `updatedAt`, D6 shared macOS failed-auth audit cap: Swift, no toolchain here.
 - Everything under "Round 3 open items for the owner" and DP-01..DP-04.
-- The console store tests (`apps/console`, `node --test`) run in no CI job; only locally.
+- ~~The console store tests (`apps/console`, `node --test`) run in no CI job; only locally.~~ Closed in round 6.
 - Under sustained overload the rotated `<file>.1` can be replaced within one flush interval (bounded; low).
 
+
+## Round 6 (2026-12-22): wrong or stuck screens, CI gaps
+
+Goal: fix what shows the user a wrong or stuck state, and run in CI what only ran locally. Same limits as before:
+no merge, keys, signing, deploys, migrations, crypto changes or dependency upgrades.
+
+- [x] R6-1 web: the master-password strength meter (register page, password form) rated a typed password as if it
+      used all 88 generator characters; `estimatePasswordEntropy` counts only the classes present.
+- [x] R6-2 web: a credential health check gives up after 15 s ("No answer from the provider"); unreadable saved
+      fields end the check with an error instead of leaving the row on "checking...".
+- [x] R6-3 api: a body over the 1 MB limit answers 413 `PAYLOAD_TOO_LARGE` instead of 400 "invalid request body".
+- [x] R6-4 CI: console tests and typecheck run in the TypeScript job; Go unit tests run with `-race`.
+
+### Round 6 behavior changes
+
+- R6-1: "aaaaaaaaaaaa" shows Fair (was Strong), "123456789012" Weak (was Fair). The generator's own estimate and
+  the 12-character minimum are unchanged.
+- R6-2: a provider silent for 15 s now ends in an `error` result; before, the check never ended.
+- R6-3: status 400 -> 413 and new error code `PAYLOAD_TOO_LARGE` for oversized bodies only.
+
+### Round 6 open items for the owner
+
+- The Anthropic health check sends a billed `messages` call to a pinned model id and no
+  `anthropic-dangerous-direct-browser-access` header, so from a browser it likely fails CORS for every key.
+  Suggested: `GET /v1/models` plus that header. Not changed: it cannot be checked against the provider here.
+- The Tavily health check runs a real search (spends a credit).
