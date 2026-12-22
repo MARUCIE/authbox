@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 
@@ -35,9 +36,15 @@ func uuidParam(w http.ResponseWriter, r *http.Request, name, invalidMsg string) 
 	return id, true
 }
 
-// decodeJSON decodes the request body into dst.
+// decodeJSON decodes the request body into dst. A body cut off by the
+// BodySizeLimit middleware answers 413, any other decode failure 400.
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			httpx.WriteError(w, http.StatusRequestEntityTooLarge, "request body too large", httpx.CodePayloadTooLarge)
+			return false
+		}
 		httpx.WriteError(w, http.StatusBadRequest, "invalid request body", httpx.CodeBadRequest)
 		return false
 	}

@@ -24,6 +24,7 @@ const (
 	CodeTOTP               = "TOTP_ERROR"
 	CodeRateLimited        = "RATE_LIMITED"
 	CodeInvalidContentType = "INVALID_CONTENT_TYPE"
+	CodePayloadTooLarge    = "PAYLOAD_TOO_LARGE"
 	CodeUpstream           = "UPSTREAM_ERROR"
 	CodeInternal           = "INTERNAL_ERROR"
 )
