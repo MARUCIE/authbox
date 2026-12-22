@@ -6,6 +6,7 @@ import { Input } from '@/components/ui/input';
 import {
   generatePassword,
   estimateEntropy,
+  estimatePasswordEntropy,
   strengthLabel,
   DEFAULT_OPTIONS,
   type GeneratorOptions,
@@ -166,7 +167,7 @@ export function PasswordForm({
           <div className="flex items-center gap-2 mt-1">
             <div className="flex-1 h-1.5 bg-[var(--muted)] rounded-full overflow-hidden">
               <div
-                className={`h-full rounded-full transition-all ${strengthColors[strengthLabel(estimateEntropy({ ...DEFAULT_OPTIONS, length: password.length })).level]}`}
+                className={`h-full rounded-full transition-all ${strengthColors[strengthLabel(estimatePasswordEntropy(password)).level]}`}
                 style={{
                   width: `${Math.min(100, (password.length / 24) * 100)}%`,
                 }}

@@ -69,6 +69,24 @@ export function estimateEntropy(options: GeneratorOptions): number {
 }
 
 /**
+ * Estimate the entropy in bits of a password the user typed, from the
+ * character classes it actually contains: lowercase (26), uppercase (26),
+ * digits (10) and anything else (33, the printable ASCII symbols and space).
+ * An upper bound: it does not see words or patterns, so it must never be
+ * read as proof that a password is strong.
+ */
+export function estimatePasswordEntropy(password: string): number {
+  const chars = Array.from(password);
+  let pool = 0;
+  if (chars.some((c) => c >= 'a' && c <= 'z')) pool += 26;
+  if (chars.some((c) => c >= 'A' && c <= 'Z')) pool += 26;
+  if (chars.some((c) => c >= '0' && c <= '9')) pool += 10;
+  if (chars.some((c) => !/^[a-zA-Z0-9]$/.test(c))) pool += 33;
+  if (pool === 0) return 0;
+  return Math.floor(chars.length * Math.log2(pool));
+}
+
+/**
  * Get a human-readable strength label for the given entropy.
  */
 export function strengthLabel(entropy: number): {

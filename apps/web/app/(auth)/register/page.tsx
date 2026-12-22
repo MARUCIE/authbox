@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { Input } from '@/components/ui/input';
 import { register } from '@/lib/auth';
-import { estimateEntropy, strengthLabel, DEFAULT_OPTIONS } from '@/lib/password-generator';
+import { estimatePasswordEntropy, strengthLabel } from '@/lib/password-generator';
 
 const STRENGTH_COLORS: Record<string, string> = {
   weak: 'var(--destructive)',
@@ -128,7 +128,7 @@ export default function RegisterPage() {
                 autoComplete="new-password"
               />
               {password && (() => {
-                const entropy = estimateEntropy({ ...DEFAULT_OPTIONS, length: password.length });
+                const entropy = estimatePasswordEntropy(password);
                 const strength = strengthLabel(entropy);
                 return (
                   <div className="flex items-center gap-2 mt-1">
